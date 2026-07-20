@@ -697,6 +697,10 @@ DEPRECATED_CODE_PATTERNS = {
     # with a DeprecationWarning; migrate to ``cable_termination__cable``.
     "cable_peer_private_attr": r"\b_cable_peer(?:_type|_id)?\b",
     "cable_termination_type_id": r"\btermination_[ab]_(?:type|id)\b",
+    # Cable ORM queries 3.2 does NOT auto-translate — these break silently
+    # (unlike ``filter(cable=…)`` / ``select_related("cable")``, which still
+    # work with a DeprecationWarning). Rewrite as ``cable_termination__cable``.
+    "cable_query_untranslated": r"Q\(\s*cable\s*=|\.order_by\(\s*['\"]-?cable['\"]|\.values(?:_list)?\(\s*['\"]cable['\"]",
     # PathEndpoint._path FK replaced by the ``cable_paths`` GenericRelation;
     # rewrite ``_path__…`` lookups as ``cable_paths__…``.
     "path_endpoint_private_lookup": r"\b_path__\w+",
