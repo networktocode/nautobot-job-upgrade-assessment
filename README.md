@@ -24,7 +24,7 @@ which produces an interactive, PDF/Word-exportable report from it.
 | Jobs | Registered jobs with per-job code-complexity analysis; scheduled-jobs detail (interval, enabled, last-run) |
 | Job approval readiness | Jobs and ScheduledJobs still using the `approval_required` flag (removed in 3.0 / 3.1 in favor of the ApprovalWorkflow model) |
 | Task-queue migration (2.4) | ScheduledJobs on the legacy `queue` CharField vs the new `job_queue` FK; Jobs still declaring `task_queues` |
-| Data-model inventory | Object counts for DCIM, IPAM, Extras, Tenancy, Circuits, Virtualization — including `DeviceRedundancyGroup` (1.5+) and `InterfaceRedundancyGroup` (1.6+) |
+| Data-model inventory | Object counts for DCIM, IPAM, Extras, Tenancy, Circuits, Virtualization — including `DeviceRedundancyGroup` (1.5+), `InterfaceRedundancyGroup` (1.6+), and `IPAddressRange` (3.2+) |
 | IPAM Namespace migration (1.x → 2.x) | VRFs with `enforce_unique`, prefixes and IPs that would collapse into the default Global namespace, duplicate-prefix / duplicate-IP candidates that will land in the Cleanup namespace, and — on 2.x+ — the realized per-namespace distribution |
 | Field-state deltas | Row counts where legacy single-FK fields still carry data: `Prefix.location` / `VLAN.location` (2.2+ became M2M), `Device.cluster` (3.0 became M2M) |
 | UI Component Framework impact (2.4) | Third-party `TemplateExtension` subclasses whose target model's detail view migrated to the new framework |
@@ -50,7 +50,7 @@ the full data-handling rationale.
 
 ## Requirements
 
-- Nautobot 1.3+, 2.x, or 3.x (verified patterns for 1.5 through 3.1)
+- Nautobot 1.3+, 2.x, or 3.x (verified patterns for 1.5 through 3.2)
 - Read-only access to the Nautobot database (the Job is marked `read_only = True`)
 - A user with permission to run Jobs and view Job Results
 
@@ -125,10 +125,14 @@ After deploy, enable and run the Job once:
 2. Click **Edit Job** and set **Enabled = true** (first-time deploys only).
 3. Click **Run Job Now**.
 4. On the Job form, pick a **Target Nautobot Version** from the dropdown.
-   Supported targets: `2.3`, `2.4`, `3.0`, `3.1` (default: `3.1`). The chosen
-   target drives the compatibility-matrix check and the `blocks_target_version`
-   flag on each installed app. Add more targets by editing
-   `TARGET_VERSION_REQUIREMENTS` at the top of the Job file.
+   Supported targets: `2.3`, `2.4`, `3.0`, `3.1`, `3.2` (default: `3.2`). The
+   chosen target drives the compatibility-matrix check and the
+   `blocks_target_version` flag on each installed app. Add more targets by
+   editing `TARGET_VERSION_REQUIREMENTS` at the top of the Job file.
+
+   > **Note on 3.2:** the `3.2` target and its deprecated-pattern catalog are
+   > sourced from the `v3.2.0b1` pre-release. Re-verify them against the GA
+   > release notes once Nautobot 3.2.0 ships.
 5. Submit. The Job typically finishes in under a minute on a medium-sized
    install; large installs with many plugins may take a few minutes.
 
