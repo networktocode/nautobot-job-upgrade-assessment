@@ -273,6 +273,7 @@ def _count_import_occurrences(content, import_path):
 # Structure:
 #   * ``V1_TO_V2_IMPORT_MOVES`` — 1.x → 2.x module/class relocations
 #   * ``V2_TO_V3_CLASS_REMOVALS`` — 2.x → 3.x classes that are gone/moved
+#   * ``V3_1_TO_V3_2_IMPORT_MOVES`` — 3.1 → 3.2 module relocations
 #   * ``V1_TO_V2_MODEL_REPLACEMENTS`` — the six big model consolidations
 #   * ``REMOVED_DEPENDENCIES`` — third-party packages Nautobot no longer uses
 #   * ``REMOVED_SETTINGS`` — settings.py keys dropped in 2.0
@@ -369,6 +370,20 @@ V2_TO_V3_CLASS_REMOVALS = {
     # --- v3.0: data-validation-engine classes folded into core ---
     "nautobot_data_validation_engine.custom_validators.DataComplianceRule": "nautobot.apps.models.DataComplianceRule",
     "nautobot_data_validation_engine.custom_validators.ComplianceError": "nautobot.apps.models.ComplianceError",
+}
+
+
+# ----------------------------------------------------------------------------
+# V3.1 → V3.2 module/class moves.
+# Source: nautobot/nautobot v3.2.0b1 release notes (#8911). The DCIM SVG
+# rendering helpers moved under ``nautobot.dcim.svg`` to make room for the
+# breakout-cable data model. Key is the old dotted path, value is the
+# replacement. NOTE: 3.2 was in beta when this catalog was written — re-verify
+# against the GA release notes before relying on it.
+# ----------------------------------------------------------------------------
+V3_1_TO_V3_2_IMPORT_MOVES = {
+    "nautobot.dcim.elevations": "nautobot.dcim.svg.rack_elevation",
+    "nautobot.dcim.breakout_diagram": "nautobot.dcim.svg.cable_breakout",
 }
 
 
@@ -497,9 +512,13 @@ DEPRECATED_API_URLS = {
 # each Nautobot release supports. The job compares the runtime against the
 # target version the user selected on the Job form and flags any mismatch.
 #
-# NOTE: These ranges are a conservative best-effort as of Nautobot 2.4 and
+# NOTE: These ranges are a conservative best-effort as of Nautobot 3.2 and
 # should be reviewed against the official release notes before each major
 # upgrade. Unknown future versions will gracefully degrade to "unknown".
+#
+# The 3.2 row is sourced from the v3.2.0b1 pre-release (``pyproject.toml`` at
+# tag ``v3.2.0b1`` and the install docs); 3.2 was still in beta when this was
+# written, so re-verify it against the GA release notes once 3.2.0 ships.
 # ----------------------------------------------------------------------------
 TARGET_VERSION_REQUIREMENTS = {
     # ``postgres_min`` / ``mysql_min`` are compared against the running DB
@@ -533,6 +552,16 @@ TARGET_VERSION_REQUIREMENTS = {
         "postgres_min": (14, 0),
         "mysql_min": (8, 0, 11),
     },
+    # 3.2 keeps 3.1's runtime floor/ceiling — no Python, Django, or database
+    # minimums changed. Python 3.13/3.14 are supported and Django stays on
+    # 5.2.x. Values confirmed against v3.2.0b1 (beta); re-verify at GA.
+    "3.2": {
+        "python_min": (3, 10),
+        "python_max": (3, 14),
+        "django": "5.2.x",
+        "postgres_min": (14, 0),
+        "mysql_min": (8, 0, 11),
+    },
 }
 
 
@@ -542,7 +571,7 @@ TARGET_VERSION_REQUIREMENTS = {
 # happen in one place.
 TARGET_VERSION_CHOICES = tuple((v, v) for v in TARGET_VERSION_REQUIREMENTS)
 
-DEFAULT_TARGET_VERSION = "3.1"
+DEFAULT_TARGET_VERSION = "3.2"
 
 
 # ----------------------------------------------------------------------------
@@ -659,6 +688,31 @@ DEPRECATED_CODE_PATTERNS = {
     "to_csv_method": r"\bdef\s+to_csv\s*\(",
     # --- 2.0: ``composite_key`` removed from user-facing APIs ---
     "composite_key": r"\bcomposite_key\b",
+    # ------------------------------------------------------------------
+    # --- 3.2 (sourced from v3.2.0b1; re-verify at GA) -----------------
+    # ------------------------------------------------------------------
+    # Cable data model reworked for breakout cables (#8974). Terminations no
+    # longer carry a single ``cable`` FK / ``_cable_peer`` cache — the link is
+    # a ``CableToCableTermination`` join table. Legacy ORM access is translated
+    # with a DeprecationWarning; migrate to ``cable_termination__cable``.
+    "cable_peer_private_attr": r"\b_cable_peer(?:_type|_id)?\b",
+    "cable_termination_type_id": r"\btermination_[ab]_(?:type|id)\b",
+    # PathEndpoint._path FK replaced by the ``cable_paths`` GenericRelation;
+    # rewrite ``_path__…`` lookups as ``cable_paths__…``.
+    "path_endpoint_private_lookup": r"\b_path__\w+",
+    # Cable.get_lanes() / Interface.get_breakout_lane() now return
+    # CableLane / BreakoutLane dataclasses instead of dicts (#9160).
+    "breakout_lane_accessor": r"\bget_breakout_lane\b",
+    # --- 3.2: JobResult field renames (#8935, #8991) ---
+    # ``terminated_at`` → ``date_terminated``; ``is_alive`` → ``liveness``
+    # (JobLiveness enum). Any code touching the old names needs updating.
+    "jobresult_terminated_at": r"\bterminated_at\b",
+    "jobresult_is_alive": r"\bis_alive\b",
+    # --- 3.2: job-execution helpers now require a ``job_kwargs`` dict (#8921) ---
+    # ``enqueue_job`` / ``execute_job`` / ``create_schedule`` /
+    # ``run_job_for_testing`` deprecate passing job parameters as loose
+    # **kwargs. Flag call sites so they can be reviewed for the new signature.
+    "job_kwargs_signature": r"\b(?:enqueue_job|execute_job|create_schedule|run_job_for_testing)\s*\(",
 }
 
 
@@ -891,6 +945,7 @@ REMOVED_CONTENT_TYPES = {
 ALL_DEPRECATED_IMPORTS = {}
 ALL_DEPRECATED_IMPORTS.update(V1_TO_V2_IMPORT_MOVES)
 ALL_DEPRECATED_IMPORTS.update(V2_TO_V3_CLASS_REMOVALS)
+ALL_DEPRECATED_IMPORTS.update(V3_1_TO_V3_2_IMPORT_MOVES)
 ALL_DEPRECATED_IMPORTS.update(V1_TO_V2_MODEL_REPLACEMENTS)
 for _dep in REMOVED_DEPENDENCIES:
     ALL_DEPRECATED_IMPORTS.setdefault(_dep, None)
@@ -1996,6 +2051,8 @@ class UpgradeReadinessAssessment(Job):
             "aggregate_count": _safe_count("ipam", "Aggregate"),
             # --- Added in 2.0 ---
             "namespace_count": _safe_count("ipam", "Namespace"),
+            # --- Added in 3.2 (None on older versions) ---
+            "ip_address_range_count": _safe_count("ipam", "IPAddressRange"),
             # --- Unchanged names, but schema shifted ---
             "prefix_count": _safe_count("ipam", "Prefix"),
             "ip_address_count": _safe_count("ipam", "IPAddress"),
