@@ -43,7 +43,8 @@ What the report covers (mirrors the method ordering below)
      GraphQL queries)
   J. Retention metrics (ObjectChange/JobResult volumes)
   K. Crypto posture (TLS/SSH endpoint inventory from configuration, local
-     OpenSSL / crypto-policy posture, PQ-readiness flags)
+     OpenSSL / crypto-policy posture, optional opt-in handshake probes,
+     PQ-readiness flags)
 
 ---------------------------------------------------------------------------
 Deprecated-pattern catalogs
@@ -77,9 +78,9 @@ from django.db import connection
 # (1.x) and ``nautobot.apps`` (2.x). Prefer the 2.x public location and fall
 # back to the 1.x path so this file loads on any supported version.
 try:
-    from nautobot.apps.jobs import Job, BooleanVar, ChoiceVar
+    from nautobot.apps.jobs import Job, BooleanVar, ChoiceVar, TextVar
 except ImportError:
-    from nautobot.extras.jobs import Job, BooleanVar, ChoiceVar
+    from nautobot.extras.jobs import Job, BooleanVar, ChoiceVar, TextVar
 
 # ``register_jobs`` is required on Nautobot 2.0+ for jobs loaded via
 # ``JOBS_ROOT`` / a git repository to be picked up by the registry; it does
@@ -1094,7 +1095,7 @@ for _dep in REMOVED_DEPENDENCIES:
 # classical (RSA/ECC-only) cryptography?" — the RSA/ECC inventory customers are
 # being asked for as part of post-quantum (PQC) migration planning.
 #
-# Two layers, neither of which opens a network connection:
+# Three layers; only the last (OFF by default) opens network connections:
 #   1. Discovery: endpoints are read from Django settings and from a handful
 #      of Nautobot models. Raw URLs are held only in memory and pass through
 #      ``_redact_url`` before they reach the report (userinfo always removed;
@@ -1103,6 +1104,10 @@ for _dep in REMOVED_DEPENDENCIES:
 #      policy and FIPS mode of *the worker this Job runs on*. Shells out to
 #      local version/policy commands with short timeouts; every tool is
 #      optional.
+#   3. Active probes (OFF by default): ``openssl s_client`` / ``ssh-keyscan``
+#      handshakes against discovered endpoints that are ALSO on the operator's
+#      allowlist. Never connects to anything that wasn't discovered from
+#      configuration, and never authenticates.
 #
 # Everything in this block is a pure function that takes its inputs as
 # arguments (settings object, subprocess runner, "now") so it can be
@@ -1149,7 +1154,23 @@ CRYPTO_FLAG_RULES = {
         "connection (ssl_verification/verify_ssl False, sslmode=require, "
         "ssl_cert_reqs=none, LDAP TLS_REQUIRE_CERT never).",
     },
-    # --- certificates ------------------------------------------------------
+    "legacy_tls_accepted": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {},
+        "description": "Probe: endpoint accepted a TLS 1.0 or TLS 1.1 handshake.",
+    },
+    "rsa_key_exchange_accepted": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {},
+        "description": "Probe: endpoint accepted a static-RSA key-exchange suite "
+        "(TLS 1.2 kRSA) — no forward secrecy; recorded sessions can be "
+        "decrypted later with the server key.",
+    },
+    # --- certificates (probed leaf AND configured certs, e.g. SAML IdP) ----
     "cert_rsa_key_too_small": {
         "enabled": True,
         "severity": "critical",
@@ -1183,8 +1204,8 @@ CRYPTO_FLAG_RULES = {
         "severity": "info",
         "scope": "endpoint",
         "params": {},
-        "description": "RSA/ECC inventory item: a certificate uses a "
-        "quantum-vulnerable public-key algorithm (RSA, ECDSA, EdDSA, DSA).",
+        "description": "RSA/ECC inventory item: a certificate or SSH host key "
+        "uses a quantum-vulnerable public-key algorithm (RSA, ECDSA, EdDSA, DSA).",
     },
     "saml_sha1_algorithm": {
         "enabled": True,
@@ -1193,6 +1214,43 @@ CRYPTO_FLAG_RULES = {
         "params": {},
         "description": "SAML security config requests a SHA-1 signature or "
         "digest algorithm.",
+    },
+    # --- post-quantum key exchange (probe) ----------------------------------
+    "endpoint_no_hybrid_pq": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "endpoint",
+        # CNSA 2.0 / NSS customers: set to "SecP384r1MLKEM1024" (ML-KEM-1024).
+        "params": {"pq_group": "X25519MLKEM768"},
+        "description": "Probe: endpoint refused a handshake offering only the "
+        "hybrid ML-KEM group — traffic to it is exposed to "
+        "harvest-now-decrypt-later.",
+    },
+    "pq_downgrade_by_policy": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "endpoint",
+        "params": {},
+        "description": "Probe: endpoint supports hybrid ML-KEM, but a handshake "
+        "using this worker's default OpenSSL/crypto-policy settings "
+        "negotiated a classical group.",
+    },
+    "pq_untestable_client": {
+        "enabled": True,
+        "severity": "info",
+        "scope": "endpoint",
+        "params": {},
+        "description": "The local openssl CLI cannot offer ML-KEM groups "
+        "(OpenSSL < 3.5), so PQ support was not tested.",
+    },
+    # --- SSH (probe) ----------------------------------------------------------
+    "ssh_host_key_weak": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {"min_rsa_bits": 2048},
+        "description": "Probe: SSH server offers a DSA host key or an RSA host "
+        "key below the minimum size.",
     },
     # --- local worker posture ----------------------------------------------
     "local_openssl_lacks_pq": {
@@ -1238,8 +1296,10 @@ CRYPTO_FLAG_RULES = {
 # the reader never mistakes "not flagged" for "verified safe".
 CRYPTO_LIMITATIONS = [
     (
-        "Discovery reads configuration only. What an endpoint can actually "
-        "negotiate (protocols, groups, certificates served) is not tested."
+        "Without the opt-in probes, discovery reads configuration only: what an "
+        "endpoint can actually negotiate is not tested. Probe results show what "
+        "an endpoint CAN negotiate with this worker's openssl CLI, which may "
+        "differ from Python's linked OpenSSL."
     ),
     (
         "Inbound client TLS (browsers/API clients -> Nautobot) usually terminates "
@@ -1251,8 +1311,9 @@ CRYPTO_LIMITATIONS = [
         "in-process on Python < 3.15 (no ssl.SSLSocket.group())."
     ),
     (
-        "Server-side posture of Redis, MySQL/PostgreSQL, Vault, LDAP, etc. is not "
-        "visible from client configuration."
+        "Server-side posture of Redis, MySQL/PostgreSQL, Vault, LDAP, etc. is only "
+        "visible to the extent a handshake reveals it; server cipher/group "
+        "preference order and client-cert requirements are not enumerated."
     ),
     (
         "Local posture reflects ONLY the worker that executed this Job. Other "
@@ -1263,6 +1324,11 @@ CRYPTO_LIMITATIONS = [
         "Host-level forwarders (e.g. rsyslog -> Splunk), OS package repositories, "
         "and outbound proxies are configured outside Nautobot and are not "
         "discovered."
+    ),
+    (
+        "SSH server PQ key-exchange support is a heuristic inferred from the "
+        "server's version banner, not tested, because a full SSH negotiation "
+        "would require an authentication attempt."
     ),
 ]
 
@@ -1299,11 +1365,32 @@ _CRYPTO_PQ_SSH_KEX_MARKERS = ("mlkem", "sntrup")
 # Timeout (seconds) for local version/policy commands.
 _CRYPTO_LOCAL_TIMEOUT = 5
 
+# Hostnames are passed as argv to openssl/ssh-keyscan. Only accept plain DNS
+# names and IP literals so a crafted remote_url ("-oProxyCommand=...") can
+# never be interpreted as a command-line option.
+_CRYPTO_SAFE_HOST_RE = re.compile(
+    r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,252})|[0-9A-Fa-f:.]+)$"
+)
+
+# Hybrid/pure ML-KEM and legacy Kyber TLS group-name fragments (upper-cased).
+_CRYPTO_PQ_GROUP_MARKERS = ("MLKEM", "KYBER")
+
+# Per-handshake timeout (seconds) and a ceiling on probed endpoints per run.
+CRYPTO_PROBE_TIMEOUT = 10
+CRYPTO_MAX_PROBED_ENDPOINTS = 50
+
 
 def _crypto_is_loopback(host):
     """Return True for loopback hostnames/addresses."""
     host = (host or "").strip("[]").lower()
     return host in _CRYPTO_LOOPBACK_HOSTS or host.startswith("127.")
+
+
+def _crypto_safe_host(host):
+    """Return True if ``host`` is safe to pass as a subprocess argument."""
+    if not host or host.startswith("-"):
+        return False
+    return bool(_CRYPTO_SAFE_HOST_RE.match(host.strip("[]")))
 
 
 def _crypto_parse_url(url):
@@ -1379,7 +1466,10 @@ def _crypto_endpoint(
         "tls_verify": None,
         "probe_kind": None,
         "mode": "discovery_only",
+        "probe": None,
+        "certificate": None,
         "configured_certificate": None,
+        "ssh": None,
         "notes": [],
         "flags": [],
         "_raw_urls": [raw_url] if raw_url else [],
@@ -2288,12 +2378,311 @@ def _crypto_local_posture(runner=None, read_file=None):
 
 
 # ---------------------------------------------------------------------------
+# Active probes (only ever called when the operator opts in).
+# ---------------------------------------------------------------------------
+
+
+def _crypto_ssh_key_bits(key_type, blob_b64):
+    """Return the size in bits of an OpenSSH public key blob."""
+    import base64
+    import struct
+
+    if key_type == "ssh-ed25519":
+        return 256
+    if key_type == "ssh-ed448":
+        return 456
+    if key_type.startswith("ecdsa-sha2-nistp"):
+        try:
+            return int(key_type.rsplit("nistp", 1)[1])
+        except ValueError:
+            return None
+    if key_type not in ("ssh-rsa", "ssh-dss"):
+        return None
+    try:
+        blob = base64.b64decode(blob_b64)
+        fields, offset = [], 0
+        while offset < len(blob) and len(fields) < 3:
+            (length,) = struct.unpack(">I", blob[offset : offset + 4])
+            fields.append(blob[offset + 4 : offset + 4 + length])
+            offset += 4 + length
+        # ssh-rsa: [type, e, n]; ssh-dss: [type, p, q, ...]
+        modulus = fields[2] if key_type == "ssh-rsa" else fields[1]
+        return int.from_bytes(modulus, "big").bit_length()
+    except Exception:
+        return None
+
+
+def _crypto_is_pq_group(name):
+    """True for hybrid / pure ML-KEM (and draft Kyber) group names."""
+    upper = (name or "").upper()
+    return any(marker in upper for marker in _CRYPTO_PQ_GROUP_MARKERS)
+
+
+def _crypto_parse_s_client(text):
+    """Extract handshake facts from ``openssl s_client`` output (brief or full)."""
+    facts = {
+        "established": False,
+        "protocol": None,
+        "cipher": None,
+        "group": None,
+        "group_is_pq": None,
+        "peer_signature_type": None,
+        "verification": None,
+        "outcome": "rejected",
+    }
+    text = text or ""
+
+    def _first(*patterns):
+        for pattern in patterns:
+            match = re.search(pattern, text, re.MULTILINE)
+            if match:
+                return match.group(1).strip()
+        return None
+
+    facts["protocol"] = _first(
+        r"^Protocol version:\s*(\S+)",
+        r"^New, (TLSv[\d.]+|SSLv\d), Cipher is",
+        r"^\s*Protocol\s*:\s*(\S+)",
+    )
+    cipher = _first(
+        r"^Ciphersuite:\s*(\S+)", r"Cipher is (\S+)", r"^\s*Cipher\s*:\s*(\S+)"
+    )
+    facts["cipher"] = None if cipher in (None, "(NONE)", "0000") else cipher
+    # OpenSSL 3.5+ prints the TLS 1.3 group directly; older versions only
+    # print the ephemeral key ("Server Temp Key: X25519, 253 bits" or
+    # "Server Temp Key: ECDH, prime256v1, 256 bits").
+    group = _first(r"Negotiated TLS1\.3 group:\s*(\S+)", r"^Negotiated group:\s*(\S+)")
+    if not group:
+        temp = _first(r"Server Temp Key:\s*([^\n]+)")
+        if temp:
+            parts = [p.strip() for p in temp.split(",")]
+            group = (
+                parts[1]
+                if parts and parts[0] in ("ECDH", "DH") and len(parts) > 2
+                else parts[0]
+            )
+            if parts[0] == "DH":
+                group = "DH-" + parts[-1].replace(" bits", "")
+    facts["group"] = group
+    facts["group_is_pq"] = _crypto_is_pq_group(group) if group else None
+    facts["peer_signature_type"] = _first(
+        r"^(?:Peer signature type|Signature type):\s*(\S+)"
+    )
+    facts["verification"] = _first(
+        r"^Verification(?: error)?:\s*([^\n]+)", r"Verify return code:\s*([^\n]+)"
+    )
+    facts["established"] = bool(facts["cipher"]) and (
+        "CONNECTION ESTABLISHED" in text
+        or "New, " in text
+        or facts["protocol"] is not None
+    )
+
+    lowered = text.lower()
+    if facts["established"]:
+        facts["outcome"] = "accepted"
+    elif any(
+        marker in lowered
+        for marker in (
+            "no protocols available",
+            "no cipher match",
+            "cannot be set",
+            "call to ssl_conf_cmd",
+            "unknown option",
+            "invalid argument",
+        )
+    ):
+        facts["outcome"] = "untested_client"
+    elif any(
+        marker in lowered
+        for marker in (
+            "connection refused",
+            "connect:errno",
+            "name or service not known",
+            "no route to host",
+            "timed out",
+            "could not resolve",
+            "bio_lookup",
+        )
+    ):
+        facts["outcome"] = "unreachable"
+    return facts
+
+
+def _crypto_extract_pem(text):
+    """Return the first PEM certificate block in ``text``, or None."""
+    match = re.search(
+        r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+        text or "",
+        re.DOTALL,
+    )
+    return match.group(0) if match else None
+
+
+def _crypto_probe_tls(host, port, probe_kind, local, runner=None, now=None):
+    """Probe a TLS / StartTLS endpoint with the system ``openssl s_client``.
+
+    Up to six short handshakes per endpoint (default, cert, hybrid-PQ-only,
+    TLS 1.0, TLS 1.1, TLS 1.2 kRSA). No application data is sent.
+    """
+    connect = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    base = ["openssl", "s_client", "-connect", connect]
+    if not re.match(r"^[0-9.:]+$", host):
+        base += ["-servername", host]
+    if probe_kind and probe_kind.startswith("starttls:"):
+        base += ["-starttls", probe_kind.split(":", 1)[1]]
+
+    result = {"tool": "openssl s_client", "client": local.get("openssl_cli_version")}
+
+    _rc, out, err = _crypto_run(
+        base + ["-brief"], runner=runner, timeout=CRYPTO_PROBE_TIMEOUT
+    )
+    if err:
+        result["error"] = err
+        return result, None
+    default = _crypto_parse_s_client(out)
+    result["default_handshake"] = default
+    if default["outcome"] != "accepted":
+        result["error"] = f"default handshake {default['outcome']}"
+        return result, None
+    result["negotiated_protocol"] = default["protocol"]
+    result["negotiated_cipher"] = default["cipher"]
+    result["negotiated_group"] = default["group"]
+    result["negotiated_group_is_pq"] = default["group_is_pq"]
+
+    certificate = None
+    _rc, out, err = _crypto_run(base, runner=runner, timeout=CRYPTO_PROBE_TIMEOUT)
+    pem = _crypto_extract_pem(out) if not err else None
+    if pem:
+        certificate = _crypto_cert_facts(pem, now=now)
+
+    pq_group = (
+        CRYPTO_FLAG_RULES.get("endpoint_no_hybrid_pq", {})
+        .get("params", {})
+        .get("pq_group", "X25519MLKEM768")
+    )
+    if local.get("openssl_cli_supports_mlkem"):
+        _rc, out, err = _crypto_run(
+            base + ["-brief", "-tls1_3", "-groups", pq_group],
+            runner=runner,
+            timeout=CRYPTO_PROBE_TIMEOUT,
+        )
+        result["hybrid_pq"] = _crypto_parse_s_client(out)["outcome"] if not err else err
+    else:
+        result["hybrid_pq"] = "client_cannot_test_pq"
+    result["hybrid_pq_group_offered"] = pq_group
+
+    # Legacy protocol / static-RSA tests drop the client security level so a
+    # refusal reflects the SERVER, not this worker's policy. If the client
+    # still cannot offer it (e.g. FIPS), the outcome is "untested_client".
+    for label, extra in (
+        ("tls1_0", ["-tls1", "-cipher", "DEFAULT:@SECLEVEL=0"]),
+        ("tls1_1", ["-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0"]),
+        ("rsa_kex_tls1_2", ["-tls1_2", "-cipher", "kRSA:@SECLEVEL=0"]),
+    ):
+        _rc, out, err = _crypto_run(
+            base + ["-brief"] + extra, runner=runner, timeout=CRYPTO_PROBE_TIMEOUT
+        )
+        result[label] = _crypto_parse_s_client(out)["outcome"] if not err else err
+    return result, certificate
+
+
+def _crypto_probe_ssh(host, port, runner=None):
+    """Collect SSH host key types/sizes via ``ssh-keyscan`` (no auth)."""
+    cmd = ["ssh-keyscan", "-T", "5", "-p", str(port), host]
+    _rc, out, err = _crypto_run(cmd, runner=runner, timeout=CRYPTO_PROBE_TIMEOUT)
+    result = {
+        "tool": "ssh-keyscan",
+        "host_keys": [],
+        "banner": None,
+        "server_pq_kex": "unknown",
+        "server_pq_kex_basis": "heuristic: inferred from the version banner, not tested",
+    }
+    if err:
+        result["error"] = err
+        return result
+    for line in out.splitlines():
+        line = line.strip()
+        banner = re.match(r"^#\s*\S+\s+(SSH-[\d.]+-\S+)", line)
+        if banner:
+            result["banner"] = banner.group(1)
+            continue
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            key_type = parts[1]
+            entry = {"type": key_type, "bits": _crypto_ssh_key_bits(key_type, parts[2])}
+            if entry not in result["host_keys"]:
+                result["host_keys"].append(entry)
+    if not result["host_keys"]:
+        result["error"] = "no host keys returned"
+    # HEURISTIC ONLY. Upstream OpenSSH made sntrup761x25519-sha512 the default
+    # KEX in 9.0, added mlkem768x25519-sha256 in 9.9 and made it the default
+    # in 10.0. RHEL 9.8 ships OpenSSH 9.9 with mlkem768x25519 enabled through
+    # crypto-policies. A server admin can disable any of these, and vendors
+    # backport, so the banner is only a hint.
+    match = re.search(r"OpenSSH_(\d+)\.(\d+)", result["banner"] or "")
+    if match:
+        version = (int(match.group(1)), int(match.group(2)))
+        if version >= (10, 0):
+            result["server_pq_kex"] = (
+                "likely: mlkem768x25519-sha256 (upstream default since OpenSSH 10.0)"
+            )
+        elif version == (9, 9):
+            result["server_pq_kex"] = (
+                "possible: mlkem768x25519-sha256 available since OpenSSH 9.9 "
+                "(enabled via crypto-policies on RHEL 9.8; upstream default only "
+                "from 10.0); sntrup761x25519-sha512 is the upstream default"
+            )
+        elif version >= (9, 0):
+            result["server_pq_kex"] = (
+                "likely: sntrup761x25519-sha512 (upstream default since OpenSSH "
+                "9.0); no ML-KEM before 9.9"
+            )
+        else:
+            result["server_pq_kex"] = "unlikely (OpenSSH < 9.0)"
+    return result
+
+
+def _crypto_select_probe_targets(records, allowlist_text):
+    """Return records eligible for probing given the operator allowlist.
+
+    ``allowlist_text`` is comma/space/newline-separated hostnames, or
+    ``all`` for every discovered endpoint. Hosts not discovered from
+    configuration are NEVER probed, even if listed.
+    """
+    tokens = {
+        t.strip().lower()
+        for t in re.split(r"[\s,;]+", allowlist_text or "")
+        if t.strip()
+    }
+    allow_all = "all" in tokens
+    targets = []
+    for rec in records:
+        if not rec.get("probe_kind") or not rec.get("host") or not rec.get("port"):
+            continue
+        if not allow_all and rec["host"].lower() not in tokens:
+            rec["mode"] = "probe_skipped"
+            rec["notes"].append("Not in probe allowlist.")
+            continue
+        if not _crypto_safe_host(rec["host"]):
+            rec["mode"] = "probe_skipped"
+            rec["notes"].append("Host string rejected by safety filter; not probed.")
+            continue
+        targets.append(rec)
+    return targets
+
+
+# ---------------------------------------------------------------------------
 # Flag evaluation.
 # ---------------------------------------------------------------------------
 
 
 def _crypto_certs_of(rec):
-    """Yield ``(label, facts)`` for every certificate known for ``rec``."""
+    """Yield ``(label, facts)`` for the probed leaf and configured certs."""
+    probed = rec.get("certificate")
+    if isinstance(probed, dict) and "error" not in probed:
+        yield "probed leaf certificate", probed
     configured = rec.get("configured_certificate")
     if isinstance(configured, dict):
         configured = [configured]
@@ -2325,6 +2714,18 @@ def _rule_tls_verification_disabled(rec, params, local):
         return None
     if rec.get("tls_verify") is False and rec.get("transport") in ("tls", "starttls"):
         return "client does not verify the server certificate"
+    return None
+
+
+def _rule_legacy_tls_accepted(rec, params, local):
+    probe = rec.get("probe") or {}
+    accepted = [v for v in ("tls1_0", "tls1_1") if probe.get(v) == "accepted"]
+    return f"accepted {', '.join(accepted)}" if accepted else None
+
+
+def _rule_rsa_key_exchange_accepted(rec, params, local):
+    if (rec.get("probe") or {}).get("rsa_kex_tls1_2") == "accepted":
+        return "accepted TLS 1.2 static-RSA key exchange"
     return None
 
 
@@ -2365,12 +2766,50 @@ def _rule_classical_public_key(rec, params, local):
         for label, facts in _crypto_certs_of(rec)
         if facts.get("quantum_vulnerable_key")
     ]
+    for key in (rec.get("ssh") or {}).get("host_keys", []):
+        items.append(f"SSH host key: {key.get('type')}-{key.get('bits')}")
     return "; ".join(items) if items else None
 
 
 def _rule_saml_sha1_algorithm(rec, params, local):
     algs = rec.get("saml_algorithms") or {}
     weak = [f"{k}={v}" for k, v in algs.items() if "sha1" in v.lower()]
+    return ", ".join(weak) if weak else None
+
+
+def _rule_endpoint_no_hybrid_pq(rec, params, local):
+    if (rec.get("probe") or {}).get("hybrid_pq") == "rejected":
+        return f"refused handshake offering only {params.get('pq_group', 'X25519MLKEM768')}"
+    return None
+
+
+def _rule_pq_downgrade_by_policy(rec, params, local):
+    probe = rec.get("probe") or {}
+    if (
+        probe.get("hybrid_pq") == "accepted"
+        and probe.get("negotiated_group_is_pq") is False
+    ):
+        return (
+            f"endpoint supports hybrid PQ but default handshake negotiated "
+            f"{probe.get('negotiated_group')}"
+        )
+    return None
+
+
+def _rule_pq_untestable_client(rec, params, local):
+    if (rec.get("probe") or {}).get("hybrid_pq") == "client_cannot_test_pq":
+        return "local openssl CLI cannot offer ML-KEM (needs OpenSSL >= 3.5)"
+    return None
+
+
+def _rule_ssh_host_key_weak(rec, params, local):
+    minimum = params.get("min_rsa_bits", 2048)
+    weak = []
+    for key in (rec.get("ssh") or {}).get("host_keys", []):
+        if key.get("type") == "ssh-dss":
+            weak.append("ssh-dss")
+        elif key.get("type") == "ssh-rsa" and key.get("bits") and key["bits"] < minimum:
+            weak.append(f"ssh-rsa-{key['bits']}")
     return ", ".join(weak) if weak else None
 
 
@@ -2422,12 +2861,18 @@ _CRYPTO_RULE_PREDICATES = {
     "plaintext_transport": _rule_plaintext_transport,
     "tls_opportunistic": _rule_tls_opportunistic,
     "tls_verification_disabled": _rule_tls_verification_disabled,
+    "legacy_tls_accepted": _rule_legacy_tls_accepted,
+    "rsa_key_exchange_accepted": _rule_rsa_key_exchange_accepted,
     "cert_rsa_key_too_small": _rule_cert_rsa_key_too_small,
     "cert_sha1_signature": _rule_cert_sha1_signature,
     "cert_expired": _rule_cert_expired,
     "cert_expiring_soon": _rule_cert_expiring_soon,
     "classical_public_key": _rule_classical_public_key,
     "saml_sha1_algorithm": _rule_saml_sha1_algorithm,
+    "endpoint_no_hybrid_pq": _rule_endpoint_no_hybrid_pq,
+    "pq_downgrade_by_policy": _rule_pq_downgrade_by_policy,
+    "pq_untestable_client": _rule_pq_untestable_client,
+    "ssh_host_key_weak": _rule_ssh_host_key_weak,
     "local_openssl_lacks_pq": _rule_local_openssl_lacks_pq,
     "local_policy_lacks_pq_subpolicy": _rule_local_policy_lacks_pq_subpolicy,
     "local_cannot_observe_live_groups": _rule_local_cannot_observe_live_groups,
@@ -2477,6 +2922,16 @@ def _crypto_summarize(endpoints, local_flags):
         "endpoint_count": len(endpoints),
         "endpoints_by_mode": modes,
         "flags_by_severity": counts,
+        "endpoints_hybrid_pq_confirmed": sum(
+            1
+            for rec in endpoints
+            if (rec.get("probe") or {}).get("hybrid_pq") == "accepted"
+        ),
+        "endpoints_hybrid_pq_refused": sum(
+            1
+            for rec in endpoints
+            if (rec.get("probe") or {}).get("hybrid_pq") == "rejected"
+        ),
     }
 
 
@@ -2484,6 +2939,8 @@ def _crypto_build_posture(
     cfg,
     get_model,
     include_full_urls=False,
+    probe_enabled=False,
+    probe_allowlist="",
     runner=None,
     environ=None,
     now=None,
@@ -2514,6 +2971,61 @@ def _crypto_build_posture(
 
     local = _crypto_local_posture(runner=runner, read_file=read_file)
 
+    probe_meta = {
+        "enabled": bool(probe_enabled),
+        "allowlist": None,
+        "probed": 0,
+        "truncated": False,
+    }
+    if probe_enabled:
+        probe_meta["allowlist"] = probe_allowlist or ""
+        targets = _crypto_select_probe_targets(endpoints, probe_allowlist)
+        if not (probe_allowlist or "").strip():
+            log(
+                "warning",
+                "Crypto probes enabled but the allowlist is empty; nothing will be probed.",
+            )
+        if len(targets) > CRYPTO_MAX_PROBED_ENDPOINTS:
+            probe_meta["truncated"] = True
+            for rec in targets[CRYPTO_MAX_PROBED_ENDPOINTS:]:
+                rec["mode"] = "probe_skipped"
+                rec["notes"].append(
+                    f"Exceeded CRYPTO_MAX_PROBED_ENDPOINTS ({CRYPTO_MAX_PROBED_ENDPOINTS})."
+                )
+            targets = targets[:CRYPTO_MAX_PROBED_ENDPOINTS]
+        for rec in targets:
+            log(
+                "info",
+                "Crypto probe: %s %s:%s",
+                rec["probe_kind"],
+                rec["host"],
+                rec["port"],
+            )
+            try:
+                if rec["probe_kind"] == "ssh":
+                    rec["ssh"] = _crypto_probe_ssh(
+                        rec["host"], rec["port"], runner=runner
+                    )
+                    rec["ssh"]["local_client_pq_kex"] = local.get("ssh_client_pq_kex")
+                else:
+                    rec["probe"], rec["certificate"] = _crypto_probe_tls(
+                        rec["host"],
+                        rec["port"],
+                        rec["probe_kind"],
+                        local,
+                        runner=runner,
+                        now=now,
+                    )
+                rec["mode"] = "probed"
+                probe_meta["probed"] += 1
+            except Exception as exc:
+                rec["mode"] = "probe_error"
+                rec["notes"].append(f"probe error: {exc}")
+    else:
+        for rec in endpoints:
+            if rec.get("probe_kind"):
+                rec["notes"].append("Active probing disabled (job input).")
+
     for rec in endpoints:
         rec["flags"] = _crypto_evaluate(rec, "endpoint", local)
     local_flags = _crypto_evaluate(local, "local", local)
@@ -2523,6 +3035,7 @@ def _crypto_build_posture(
         "schema_version": 1,
         "url_detail": URL_DETAIL_FULL if include_full_urls else URL_DETAIL_HOST_ONLY,
         "summary": _crypto_summarize(endpoints, local_flags),
+        "probes": probe_meta,
         "local_posture": local,
         "local_flags": local_flags,
         "endpoints": endpoints,
@@ -2599,6 +3112,29 @@ class UpgradeReadinessAssessment(Job):
             "passwords and tokens (userinfo) are removed in both modes."
         ),
     )
+    # Crypto posture (Section T) active probes: OFF unless the operator ticks
+    # the box AND lists the hosts they approved (or "all").
+    crypto_probe_enabled = BooleanVar(
+        default=False,
+        required=False,
+        label="Crypto posture: run active TLS/SSH probes",
+        description=(
+            "Opt-in. Performs short openssl s_client / ssh-keyscan handshakes "
+            "(no authentication, no application data) against endpoints "
+            "discovered from Nautobot's own configuration. Leave off unless "
+            "change control has approved outbound probes from the worker."
+        ),
+    )
+    crypto_probe_hosts = TextVar(
+        default="",
+        required=False,
+        label="Crypto posture: probe allowlist",
+        description=(
+            "Hostnames to probe (comma/space/newline separated), or 'all' for "
+            "every discovered endpoint. Hosts that were not discovered from "
+            "configuration are never probed, even if listed."
+        ),
+    )
 
     class Meta:
         name = "Upgrade Readiness Assessment"
@@ -2655,6 +3191,12 @@ class UpgradeReadinessAssessment(Job):
         # field as a named kwarg. Accept both.
         target_version = (
             _job_input(args, kwargs, "target_version") or DEFAULT_TARGET_VERSION
+        )
+        crypto_probe_enabled = bool(
+            kwargs.get("crypto_probe_enabled", form_data.get("crypto_probe_enabled"))
+        )
+        crypto_probe_hosts = (
+            kwargs.get("crypto_probe_hosts", form_data.get("crypto_probe_hosts")) or ""
         )
 
         # Stored on the instance so every ``_get_*`` section can honour it
@@ -2717,7 +3259,9 @@ class UpgradeReadinessAssessment(Job):
             # Section J — run Nautobot's own pre-migration validators
             "pre_migrate_report": self._get_pre_migrate_report(),
             # Section T — TLS/SSH crypto posture (PQC readiness inventory)
-            "crypto_posture": self._get_crypto_posture(),
+            "crypto_posture": self._get_crypto_posture(
+                crypto_probe_enabled, crypto_probe_hosts
+            ),
         }
 
         self._emit_log("info", "Assessment data collection complete.")
@@ -5243,11 +5787,12 @@ class UpgradeReadinessAssessment(Job):
     # SECTION T — CRYPTO POSTURE (TLS / SSH, PQC READINESS)
     # ==================================================================
     # Thin wrapper around ``_crypto_build_posture`` (module level, pure and
-    # unit-testable). Reads configuration and runs local version/policy
-    # commands only; it opens no network connections.
+    # unit-testable). Discovery + local posture always run and open no
+    # network connections; probes run only when ``crypto_probe_enabled`` is
+    # ticked, and only against allowlisted hosts discovered from config.
     # ==================================================================
 
-    def _get_crypto_posture(self):
+    def _get_crypto_posture(self, probe_enabled=False, probe_hosts=""):
         """Inventory TLS/SSH endpoints and flag weak / non-PQ configurations."""
         import os as _os
 
@@ -5256,6 +5801,8 @@ class UpgradeReadinessAssessment(Job):
                 settings,
                 _safe_get_model,
                 include_full_urls=getattr(self, "_include_full_urls", False),
+                probe_enabled=probe_enabled,
+                probe_allowlist=probe_hosts,
                 environ=_os.environ,
                 log=self._emit_log,
             )
@@ -5266,9 +5813,10 @@ class UpgradeReadinessAssessment(Job):
         summary = report.get("summary", {})
         self._emit_log(
             "info",
-            "Crypto posture: %s endpoint(s), flags by severity %s.",
+            "Crypto posture: %s endpoint(s), flags by severity %s (probes %s).",
             summary.get("endpoint_count"),
             summary.get("flags_by_severity"),
+            "enabled" if probe_enabled else "disabled",
         )
         for flag in report.get("local_flags", []):
             if flag["severity"] in ("critical", "high", "medium"):
