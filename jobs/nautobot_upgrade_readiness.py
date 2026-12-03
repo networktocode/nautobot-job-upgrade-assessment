@@ -23,6 +23,11 @@ The output contains NO device credentials, passwords, custom-field values,
 or user-generated content. Only schema shape, object counts, import paths,
 class names, and deprecated-pattern evidence are included.
 
+URLs (Git remotes, webhook payload URLs) pass through ``_redact_url``:
+userinfo is always stripped, and unless the ``include_full_urls`` input is
+ticked only ``scheme://host[:port]`` is kept. The report's top-level
+``url_detail`` field records which mode was used.
+
 ---------------------------------------------------------------------------
 What the report covers (mirrors the method ordering below)
 ---------------------------------------------------------------------------
@@ -70,9 +75,9 @@ from django.db import connection
 # (1.x) and ``nautobot.apps`` (2.x). Prefer the 2.x public location and fall
 # back to the 1.x path so this file loads on any supported version.
 try:
-    from nautobot.apps.jobs import Job, ChoiceVar
+    from nautobot.apps.jobs import Job, BooleanVar, ChoiceVar
 except ImportError:
-    from nautobot.extras.jobs import Job, ChoiceVar
+    from nautobot.extras.jobs import Job, BooleanVar, ChoiceVar
 
 # ``register_jobs`` is required on Nautobot 2.0+ for jobs loaded via
 # ``JOBS_ROOT`` / a git repository to be picked up by the registry; it does
@@ -260,6 +265,95 @@ def _count_import_occurrences(content, import_path):
         count += len(re.findall(pattern, content))
 
     return count
+
+
+# ----------------------------------------------------------------------------
+# URL redaction. Every URL that leaves this Job (report or log) goes through
+# ``_redact_url``. Userinfo (``user:password@`` / ``token@``) is ALWAYS
+# removed. Unless the operator ticks ``include_full_urls``, paths, query
+# strings and fragments are dropped too: webhook paths and ``?token=`` query
+# strings routinely carry secrets.
+# ----------------------------------------------------------------------------
+URL_DETAIL_HOST_ONLY = "host_only"
+URL_DETAIL_FULL = "full"
+_REDACTED = "<redacted>"
+
+# host or [IPv6] with an optional numeric port: the only authority shapes we
+# trust. Anything else (e.g. an unencoded "/" inside a password that makes the
+# authority ambiguous) is redacted wholesale rather than risk a credential leak.
+_URL_HOSTPORT_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._~%-]+)(?::\d*)?$")
+_URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)(.*)$", re.DOTALL)
+# scp-style Git remote: ``[user@]host:path`` (no scheme, path not "//...").
+_URL_SCP_RE = re.compile(
+    r"^(?:[^@\s/:]+@)?(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(?P<path>(?!//).*)$",
+    re.DOTALL,
+)
+
+
+def _redact_url(url, include_full=False):
+    """Return a credential-free rendering of ``url`` for the report.
+
+    ``include_full=False`` (default): ``scheme://host[:port]`` only.
+    ``include_full=True``: the full URL minus userinfo.
+
+    Edge cases:
+      * ``None`` → ``None``; ``""``/whitespace → ``""``.
+      * Passwords containing ``@`` are handled (the authority is split on the
+        LAST ``@``); IPv6 literals keep their brackets.
+      * scp-style remotes (``git@host:org/repo.git``) render as
+        ``ssh://host`` or, in full mode, ``host:org/repo.git``.
+      * Strings with no scheme render as ``host[:port]`` / the stripped
+        string; local paths as ``<local-path>`` / the path.
+      * Anything whose authority can't be parsed unambiguously becomes
+        ``<redacted>`` in both modes.
+    """
+    if url is None:
+        return None
+    text = str(url).strip()
+    if not text:
+        return ""
+
+    match = _URL_SCHEME_RE.match(text)
+    if match:
+        scheme, netloc, rest = match.groups()
+        scheme = scheme.lower()
+        hostport = netloc.rpartition("@")[2]
+        if hostport and not _URL_HOSTPORT_RE.match(hostport):
+            return f"{scheme}://{_REDACTED}"
+        base = f"{scheme}://{hostport}"
+        return base + rest if include_full else base
+
+    if text.startswith(("/", ".", "~")):
+        return text if include_full else "<local-path>"
+
+    # "host:6379" / "host:8080/x" — host and numeric port, not an scp path.
+    host_port = re.match(
+        r"^(?:[^@\s/]+@)?(\[[0-9A-Fa-f:.]+\]:\d+|[^@\s/:\[\]]+:\d+)(/.*)?$",
+        text,
+        re.DOTALL,
+    )
+    if host_port:
+        if not _URL_HOSTPORT_RE.match(host_port.group(1)):
+            return _REDACTED
+        return (
+            host_port.group(1) + (host_port.group(2) or "")
+            if include_full
+            else host_port.group(1)
+        )
+
+    # scp-style, unless the "path" carries an "@" in its first segment: then
+    # the string is really "user:password@host/..." and the ":" is userinfo.
+    scp = _URL_SCP_RE.match(text)
+    if scp and "@" not in scp.group("path").split("/", 1)[0]:
+        host = scp.group("host")
+        return f"{host}:{scp.group('path')}" if include_full else f"ssh://{host}"
+
+    # No scheme: "[user@]host[/path]".
+    head, sep, tail = text.partition("/")
+    hostport = head.rpartition("@")[2]
+    if hostport and _URL_HOSTPORT_RE.match(hostport):
+        return hostport + sep + tail if include_full else hostport
+    return _REDACTED
 
 
 # ============================================================================
@@ -1006,6 +1100,19 @@ class UpgradeReadinessAssessment(Job):
             "per-app compatibility gating and the Python/Django matrix check."
         ),
     )
+    # Data-safety control honoured by every section that emits a URL. Off:
+    # ``scheme://host[:port]`` only. On: full URL. Userinfo is stripped in
+    # both modes.
+    include_full_urls = BooleanVar(
+        default=False,
+        required=False,
+        label="Include full URLs",
+        description=(
+            "Off (default): URLs in the report are reduced to scheme://host[:port]. "
+            "On: paths and query strings are kept. Embedded usernames, "
+            "passwords and tokens (userinfo) are removed in both modes."
+        ),
+    )
 
     class Meta:
         name = "Upgrade Readiness Assessment"
@@ -1017,6 +1124,10 @@ class UpgradeReadinessAssessment(Job):
     # ------------------------------------------------------------------
     # Logging shim (Nautobot 1.x vs 2.x differ)
     # ------------------------------------------------------------------
+    def _url(self, url):
+        """Render ``url`` per this run's ``include_full_urls`` choice."""
+        return _redact_url(url, getattr(self, "_include_full_urls", False))
+
     def _emit_log(self, level, msg, *args):
         """Version-agnostic logging.
 
@@ -1062,7 +1173,19 @@ class UpgradeReadinessAssessment(Job):
             target_version = data.get("target_version")
         target_version = target_version or DEFAULT_TARGET_VERSION
 
+        # Same 1.x/2.x dual convention for the URL-detail switch. Stored on
+        # the instance so every ``_get_*`` section can honour it without
+        # changing their signatures.
+        form_data = args[0] if args and isinstance(args[0], dict) else {}
+        self._include_full_urls = bool(
+            kwargs.get("include_full_urls", form_data.get("include_full_urls"))
+        )
+
         results = {
+            # Which URL rendering every section used (see ``_redact_url``).
+            "url_detail": (
+                URL_DETAIL_FULL if self._include_full_urls else URL_DETAIL_HOST_ONLY
+            ),
             # Assessment metadata — what target the rest of the report is
             # evaluated against.
             "assessment_metadata": {
@@ -2369,7 +2492,7 @@ class UpgradeReadinessAssessment(Job):
                 integrations["webhooks"].append(
                     {
                         "name": wh.name,
-                        "payload_url": wh.payload_url,
+                        "payload_url": self._url(wh.payload_url),
                         "type_create": wh.type_create,
                         "type_update": wh.type_update,
                         "type_delete": wh.type_delete,
@@ -2424,7 +2547,7 @@ class UpgradeReadinessAssessment(Job):
                 integrations["git_repositories"].append(
                     {
                         "name": repo.name,
-                        "remote_url": repo.remote_url,
+                        "remote_url": self._url(repo.remote_url),
                         "provided_contents": [str(c) for c in contents],
                         "credential_style": credential_style,
                         "has_inline_username": has_inline_username,
@@ -2924,7 +3047,7 @@ class UpgradeReadinessAssessment(Job):
                         findings["webhooks"].append(
                             {
                                 "name": getattr(wh, "name", ""),
-                                "payload_url": payload_url,
+                                "payload_url": self._url(payload_url),
                                 "hits": hits,
                             }
                         )
