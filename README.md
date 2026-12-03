@@ -37,6 +37,7 @@ which produces an interactive, PDF/Word-exportable report from it.
 | Migrations | Applied per-app counts and any pending migrations |
 | Retention | ObjectChange / JobResult / JobLogEntry / admin-log row counts (pre-upgrade pruning candidates) |
 | Pre-migrate audit | Captured output from Nautobot's `pre_migrate`, `audit_dynamic_groups`, and `audit_graphql_queries` management commands (when available on the running version) |
+| Crypto posture (PQC readiness) | Configuration-only inventory of the TLS/SSH endpoints Nautobot uses (DB, Redis/Sentinel, LDAP, SAML IdPs, secrets providers, Git, webhooks, ExternalIntegrations, SMTP, syslog): transport, TLS mode and verification, and configured-cert key type, size and expiry. Also records the worker's local OpenSSL, crypto-policy and FIPS posture. Data-driven flag rules with severities. Makes no network connections. See [docs/crypto-posture.md](docs/crypto-posture.md) |
 
 ### Data safety
 
@@ -70,6 +71,9 @@ No extra Python dependencies beyond Nautobot itself. Optional but nice-to-have:
 - **`PROMETHEUS_MULTIPROC_DIR`** configured and shared between uWSGI + Celery —
   lets the Prometheus probe see aggregated counts across all Nautobot workers
   instead of only its own process.
+- **`openssl`**, **`ssh`**, and on RHEL **`update-crypto-policies`** on the
+  worker. The crypto-posture section uses them for local version/policy
+  queries only, and records any that are missing as unavailable.
 
 ---
 
