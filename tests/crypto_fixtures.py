@@ -2,7 +2,9 @@
 
 import base64
 import datetime
+import importlib.util
 import types
+import unittest
 
 NOW = datetime.datetime(2026, 12, 3, tzinfo=datetime.timezone.utc)
 
@@ -21,6 +23,11 @@ WEAK_SHA1_RSA1024_DER_B64 = (
     "KoZIhvcNAQEFBQADgYEAbewd+9A69HVXktS/heDIf7WeIVH41T0mDA0MyZDeoHB1OoqXtRiqg/Kj"
     "UKgldynPHPvdqIqpEuq1EkHrUTHVta38ddObAzaL2GAI81mey97ixc5YJxIMNQ0CEAxVWqKHWsWg"
     "Zp2z41qm0gvUBCZVXJ6BF95FcUAeTHvO7tGdjxI="
+)
+
+# Nautobot always ships ``cryptography``; a bare checkout may not have it.
+requires_cryptography = unittest.skipUnless(
+    importlib.util.find_spec("cryptography"), "needs the cryptography package"
 )
 
 

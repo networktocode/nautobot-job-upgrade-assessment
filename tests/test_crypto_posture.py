@@ -19,6 +19,7 @@ from crypto_fixtures import (
     local_runner,
     make_cert,
     read_file_factory,
+    requires_cryptography,
     rules_of,
 )
 from job_loader import load_job_module
@@ -189,6 +190,33 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(by_host[("s1.corp", 26379)]["category"], "redis_sentinel")
         self.assertEqual(by_host[("s2.corp", 26379)]["transport"], "plaintext")
 
+    def test_django_redis_sentinel_location_is_not_an_endpoint(self):
+        cfg = types.SimpleNamespace(
+            CACHES={
+                "default": {
+                    "BACKEND": "django_redis.cache.RedisCache",
+                    "LOCATION": "redis://mymaster/0",
+                    "OPTIONS": {
+                        "CLIENT_CLASS": "django_redis.client.SentinelClient",
+                        "SENTINELS": [("s1.corp", 26379)],
+                    },
+                }
+            }
+        )
+        hosts = {r["host"] for r in M._crypto_discover_redis(cfg)}
+        self.assertEqual(hosts, {"s1.corp"})
+
+    def test_cacheops_string_dict_and_bad_port(self):
+        for cacheops, expected in (
+            ("rediss://cache.corp:6380/0", ("cache.corp", 6380, "tls")),
+            ({"host": "cache.corp", "ssl": True}, ("cache.corp", 6379, "tls")),
+            ({"host": "cache.corp", "port": "x"}, ("cache.corp", None, "plaintext")),
+        ):
+            with self.subTest(cacheops=cacheops):
+                cfg = types.SimpleNamespace(CACHEOPS_REDIS=cacheops)
+                (rec,) = M._crypto_discover_redis(cfg)
+                self.assertEqual((rec["host"], rec["port"], rec["transport"]), expected)
+
     def test_redis_url_list_merge(self):
         cfg = types.SimpleNamespace(
             CACHES={
@@ -217,6 +245,16 @@ class DiscoveryTests(unittest.TestCase):
         cfg = types.SimpleNamespace(AUTH_LDAP_SERVER_URI="ldap://dc1.corp")
         self.assertEqual(M._crypto_discover_ldap(cfg)[0]["transport"], "plaintext")
 
+    def test_ldap_require_cert_never_and_allow_disable_verify(self):
+        for value, verify in ((0, False), (3, False), (2, True), (4, True)):
+            with self.subTest(value=value):
+                cfg = types.SimpleNamespace(
+                    AUTH_LDAP_SERVER_URI="ldaps://dc1.corp",
+                    AUTH_LDAP_GLOBAL_OPTIONS={0x6006: value},
+                )
+                self.assertIs(M._crypto_discover_ldap(cfg)[0]["tls_verify"], verify)
+
+    @requires_cryptography
     def test_saml_idp_cert_flags(self):
         _, ok_der = make_cert(key_size=3072, days_valid=10)
         wrapped = "\n".join(ok_der[i : i + 64] for i in range(0, len(ok_der), 64))
@@ -426,17 +464,35 @@ class RuleTableTests(unittest.TestCase):
             self.assertIn(rule["severity"], M.CRYPTO_SEVERITIES)
             self.assertIn(rule["scope"], ("endpoint", "local"))
 
-    def test_loopback_plaintext_ignored(self):
-        rec = M._crypto_endpoint("x", "redis", "redis", "127.0.0.1", 6379, "plaintext")
-        self.assertEqual(M._crypto_evaluate(rec, "endpoint", {}), [])
+    def test_loopback_transport_flags_ignored(self):
+        for transport, verify in (
+            ("plaintext", None),
+            ("tls_opportunistic", None),
+            ("tls", False),
+        ):
+            with self.subTest(transport=transport):
+                rec = M._crypto_endpoint(
+                    "x", "db", "postgresql", "127.0.0.1", 5432, transport
+                )
+                rec["tls_verify"] = verify
+                self.assertEqual(M._crypto_evaluate(rec, "endpoint", {}), [])
 
 
 class CertFactsTests(unittest.TestCase):
+    @requires_cryptography
     def test_ec_cert(self):
         pem, _ = make_cert(ec=True)
         facts = M._crypto_cert_facts(pem, now=NOW)
         self.assertEqual((facts["key_type"], facts["curve"]), ("EC", "secp256r1"))
         self.assertTrue(facts["quantum_vulnerable_key"])
+
+    @requires_cryptography
+    def test_expired_cert_flagged(self):
+        pem, _ = make_cert(days_valid=-5)
+        rec = M._crypto_endpoint("x", "saml_idp", "https", "sso.corp", 443, "tls")
+        rec["configured_certificate"] = M._crypto_cert_facts(pem, now=NOW)
+        rules = {f["rule"] for f in M._crypto_evaluate(rec, "endpoint", {})}
+        self.assertIn("cert_expired", rules)
 
     def test_garbage_cert(self):
         self.assertIn("error", M._crypto_cert_facts("not-a-cert"))

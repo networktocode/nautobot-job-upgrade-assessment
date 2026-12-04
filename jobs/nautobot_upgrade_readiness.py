@@ -1136,7 +1136,7 @@ CRYPTO_FLAG_RULES = {
         "enabled": True,
         "severity": "medium",
         "scope": "endpoint",
-        "params": {},
+        "params": {"ignore_loopback": True},
         "description": "TLS is attempted but not required (e.g. sslmode=prefer, "
         "ssl_mode=PREFERRED) — an active attacker can strip it.",
     },
@@ -1144,7 +1144,7 @@ CRYPTO_FLAG_RULES = {
         "enabled": True,
         "severity": "medium",
         "scope": "endpoint",
-        "params": {},
+        "params": {"ignore_loopback": True},
         "description": "Certificate verification is disabled for this client "
         "connection (ssl_verification/verify_ssl False, sslmode=require, "
         "ssl_cert_reqs=none, LDAP TLS_REQUIRE_CERT never).",
@@ -1588,10 +1588,12 @@ def _crypto_discover_redis(cfg):
                 else None
             )
             verify = _crypto_redis_verify(pool_kwargs)
-            for url in _crypto_redis_urls(cache.get("LOCATION")):
-                _add_url(f"settings.CACHES.{alias}.LOCATION", url, verify)
             # django-redis SentinelClient: OPTIONS["SENTINELS"] = [(host, port)]
+            # and LOCATION's "host" is the master's service name, not a server.
             sentinels = options.get("SENTINELS") if isinstance(options, dict) else None
+            if not sentinels:
+                for url in _crypto_redis_urls(cache.get("LOCATION")):
+                    _add_url(f"settings.CACHES.{alias}.LOCATION", url, verify)
             sentinel_kwargs = (
                 options.get("SENTINEL_KWARGS") if isinstance(options, dict) else None
             )
@@ -1661,13 +1663,17 @@ def _crypto_discover_redis(cfg):
         _add_url("settings.CACHEOPS_REDIS", cacheops)
     elif isinstance(cacheops, dict) and cacheops.get("host"):
         tls = bool(cacheops.get("ssl"))
+        try:
+            cacheops_port = int(cacheops.get("port") or 6379)
+        except (TypeError, ValueError):
+            cacheops_port = None
         found.append(
             _crypto_endpoint(
                 "settings.CACHEOPS_REDIS",
                 "redis",
                 "rediss" if tls else "redis",
                 str(cacheops.get("host")),
-                int(cacheops.get("port") or 6379),
+                cacheops_port,
                 "tls" if tls else "plaintext",
                 probe_kind="tls" if tls else None,
             )
@@ -1696,12 +1702,13 @@ def _crypto_discover_ldap(cfg):
             )
         return found
     start_tls = bool(getattr(cfg, "AUTH_LDAP_START_TLS", False))
-    # OPT_X_TLS_REQUIRE_CERT (0x6006) = OPT_X_TLS_NEVER (0) disables verify.
+    # OPT_X_TLS_REQUIRE_CERT (0x6006): NEVER (0) and ALLOW (3) both accept a
+    # bad server certificate.
     verify = None
     for opt_name in ("AUTH_LDAP_GLOBAL_OPTIONS", "AUTH_LDAP_CONNECTION_OPTIONS"):
         opts = getattr(cfg, opt_name, None)
         if isinstance(opts, dict) and 0x6006 in opts:
-            verify = opts.get(0x6006) != 0
+            verify = opts.get(0x6006) not in (0, 3)
     for piece in re.split(r"[\s,]+", str(uri)):
         rec = _crypto_endpoint_from_url(
             "settings.AUTH_LDAP_SERVER_URI", "ldap", piece, tls_verify=verify
@@ -1887,13 +1894,17 @@ def _crypto_discover_email_and_logging(cfg):
             if "SysLogHandler" in cls:
                 address = handler.get("address")
                 if isinstance(address, (list, tuple)) and len(address) == 2:
+                    try:
+                        syslog_port = int(address[1])
+                    except (TypeError, ValueError):
+                        syslog_port = None
                     found.append(
                         _crypto_endpoint(
                             source,
                             "syslog",
                             "syslog",
                             str(address[0]),
-                            int(address[1]),
+                            syslog_port,
                             "plaintext",
                             notes=["logging.handlers.SysLogHandler has no TLS"],
                         )
@@ -2302,12 +2313,16 @@ def _rule_plaintext_transport(rec, params, local):
 
 
 def _rule_tls_opportunistic(rec, params, local):
+    if params.get("ignore_loopback") and _crypto_is_loopback(rec.get("host")):
+        return None
     if rec.get("transport") == "tls_opportunistic":
         return "TLS is preferred but not required; can be downgraded to plaintext"
     return None
 
 
 def _rule_tls_verification_disabled(rec, params, local):
+    if params.get("ignore_loopback") and _crypto_is_loopback(rec.get("host")):
+        return None
     if rec.get("tls_verify") is False and rec.get("transport") in ("tls", "starttls"):
         return "client does not verify the server certificate"
     return None

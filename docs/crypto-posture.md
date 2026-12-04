@@ -28,8 +28,7 @@ these settings are being touched anyway.
 | 1. Discovery | no | Reads settings and models and builds one record per endpoint (scheme, host, port, transport, verify flag, sources, configured certificates) |
 | 2. Local posture | no | Records OpenSSL (Python-linked *and* CLI), Python, OpenSSH, `update-crypto-policies --show`, FIPS mode and OS release for **this worker only** |
 
-> Opt-in active handshake probes are added on top of this in a separate change
-> (`feature/crypto-posture-probes`).
+> Opt-in active handshake probes are added on top of this in a separate change.
 
 The code follows the existing file's conventions:
 
@@ -82,15 +81,15 @@ network.
 ## Flag rules
 
 Rules live in the `CRYPTO_FLAG_RULES` dict near the top of the section. Each
-rule has `enabled`, `severity`, `scope` and `params`, so customers can tune it
-without touching the code. Each rule maps to a small predicate in
+rule has `enabled`, `severity`, `scope` and `params`, so customers can tune a rule
+by editing this one dict in the Job file rather than the predicate logic. Each rule maps to a small predicate in
 `_CRYPTO_RULE_PREDICATES`.
 
 | Rule | Default severity | Fires when |
 |------|------------------|------------|
 | `plaintext_transport` | high | `redis://`, `ldap://` without StartTLS, DB without TLS options, `http://`, plain SMTP or remote syslog. Loopback is ignored by default (`ignore_loopback`) |
-| `tls_opportunistic` | medium | `sslmode=prefer`/`allow`/unset, `ssl_mode=PREFERRED` |
-| `tls_verification_disabled` | medium | `ssl_verification`/`verify_ssl`/`verify*` False, `sslmode=require`, `ssl_mode=REQUIRED`, `ssl_cert_reqs=none`, LDAP `TLS_REQUIRE_CERT=never` |
+| `tls_opportunistic` | medium | `sslmode=prefer`/`allow`/unset, `ssl_mode=PREFERRED`. Loopback is ignored by default |
+| `tls_verification_disabled` | medium | `ssl_verification`/`verify_ssl`/`verify*` False, `sslmode=require`, `ssl_mode=REQUIRED`, `ssl_cert_reqs=none`, LDAP `TLS_REQUIRE_CERT` never/allow. Loopback is ignored by default |
 | `cert_rsa_key_too_small` | **critical** | configured cert (e.g. SAML IdP) with RSA < `min_rsa_bits` (2048) |
 | `cert_sha1_signature` | high | cert signed with SHA-1 or MD5 |
 | `cert_expired` / `cert_expiring_soon` | critical / medium | `days_remaining` < 0 / < `days` (30) |
@@ -177,8 +176,8 @@ as "verified":
 
 - **No network connections.** The only subprocesses are local version/policy
   queries.
-- **No secret values are read.** URL-shaped values are rendered through
-  `_redact_url`, and token/password keys are never touched.
+- **No secret values are emitted.** Only URL-shaped values are reported, and
+  they are rendered through `_redact_url`, which always strips userinfo.
 - **Still read-only.** The Job remains `read_only = True` and
   `has_sensitive_variables = False`.
 
