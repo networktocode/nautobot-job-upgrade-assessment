@@ -46,6 +46,14 @@ names, and deprecated-pattern evidence are collected. See the module docstring
 in [jobs/nautobot_upgrade_readiness.py](jobs/nautobot_upgrade_readiness.py) for
 the full data-handling rationale.
 
+**URLs are reduced by default.** Git remote URLs and webhook payload URLs are
+reported as `scheme://host[:port]` only, because their paths and query strings
+often carry secrets (e.g. chat-webhook paths, `?token=`). Tick **Include full
+URLs** on the Job form to keep paths and queries. Embedded usernames,
+passwords and tokens (`user:pass@`, `token@`) are removed in **both** modes.
+The report's top-level `url_detail` field (`"host_only"` or `"full"`) records
+which mode was used.
+
 ---
 
 ## Requirements
@@ -133,7 +141,10 @@ After deploy, enable and run the Job once:
    > **Note on 3.2:** the `3.2` target and its deprecated-pattern catalog are
    > sourced from the `v3.2.0b1` pre-release. Re-verify them against the GA
    > release notes once Nautobot 3.2.0 ships.
-5. Submit. The Job typically finishes in under a minute on a medium-sized
+5. *(Optional)* tick **Include full URLs** if the reviewer needs URL paths
+   (e.g. to see which webhook endpoint is called). It is off by default. See
+   [Data safety](#data-safety).
+6. Submit. The Job typically finishes in under a minute on a medium-sized
    install; large installs with many plugins may take a few minutes.
 
 ### Retrieving the JSON output
@@ -199,4 +210,11 @@ For syntax validation without a live Nautobot:
 
 ```bash
 python -m py_compile jobs/nautobot_upgrade_readiness.py
+```
+
+Unit tests need only the standard library. Nautobot, Django, a database and
+network access are not required, because `tests/job_loader.py` stubs them:
+
+```bash
+python -m unittest discover -s tests -v
 ```
