@@ -66,10 +66,12 @@ Usage
 """
 
 import importlib
+import ipaddress
 import json
 import pathlib
 import platform
 import re
+import time
 
 from django.conf import settings
 from django.db import connection
@@ -1231,9 +1233,9 @@ CRYPTO_FLAG_RULES = {
         "severity": "medium",
         "scope": "endpoint",
         "params": {},
-        "description": "Probe: endpoint supports hybrid ML-KEM, but a handshake "
-        "using this worker's default OpenSSL/crypto-policy settings "
-        "negotiated a classical group.",
+        "description": "Probe: endpoint supports hybrid ML-KEM, but the default "
+        "handshake negotiated a classical group (server group preference or "
+        "this worker's OpenSSL/crypto-policy settings).",
     },
     "pq_untestable_client": {
         "enabled": True,
@@ -1378,6 +1380,13 @@ _CRYPTO_PQ_GROUP_MARKERS = ("MLKEM", "KYBER")
 # Per-handshake timeout (seconds) and a ceiling on probed endpoints per run.
 CRYPTO_PROBE_TIMEOUT = 10
 CRYPTO_MAX_PROBED_ENDPOINTS = 50
+# Wall-clock budget (seconds) for all probes in one run. Endpoints not started
+# within it are skipped, so slow or filtered hosts can't push the Job past
+# Celery's task time limit (Nautobot's default soft limit is 300 s).
+CRYPTO_PROBE_BUDGET = 180
+# ssh-keyscan's own connect timeout; the subprocess gets CRYPTO_PROBE_TIMEOUT
+# on top of it so a slow but successful scan isn't cut off.
+_CRYPTO_SSH_KEYSCAN_TIMEOUT = 5
 
 
 def _crypto_is_loopback(host):
@@ -1390,7 +1399,18 @@ def _crypto_safe_host(host):
     """Return True if ``host`` is safe to pass as a subprocess argument."""
     if not host or host.startswith("-"):
         return False
-    return bool(_CRYPTO_SAFE_HOST_RE.match(host.strip("[]")))
+    if host.startswith("[") != host.endswith("]"):
+        return False
+    return bool(_CRYPTO_SAFE_HOST_RE.fullmatch(host.strip("[]")))
+
+
+def _crypto_is_ip_literal(host):
+    """Return True if ``host`` is an IPv4 or IPv6 address (no SNI for these)."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
 
 
 def _crypto_parse_url(url):
@@ -2522,11 +2542,13 @@ def _crypto_probe_tls(host, port, probe_kind, local, runner=None, now=None):
     """Probe a TLS / StartTLS endpoint with the system ``openssl s_client``.
 
     Up to six short handshakes per endpoint (default, cert, hybrid-PQ-only,
-    TLS 1.0, TLS 1.1, TLS 1.2 kRSA). No application data is sent.
+    TLS 1.0, TLS 1.1, TLS 1.2 kRSA). No credentials or queries are sent;
+    StartTLS endpoints only see the protocol's TLS upgrade request. After a
+    timeout the remaining handshakes are not attempted.
     """
     connect = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     base = ["openssl", "s_client", "-connect", connect]
-    if not re.match(r"^[0-9.:]+$", host):
+    if not _crypto_is_ip_literal(host):
         base += ["-servername", host]
     if probe_kind and probe_kind.startswith("starttls:"):
         base += ["-starttls", probe_kind.split(":", 1)[1]]
@@ -2554,19 +2576,23 @@ def _crypto_probe_tls(host, port, probe_kind, local, runner=None, now=None):
     pem = _crypto_extract_pem(out) if not err else None
     if pem:
         certificate = _crypto_cert_facts(pem, now=now)
+    timed_out = err == "timeout"
 
     pq_group = (
         CRYPTO_FLAG_RULES.get("endpoint_no_hybrid_pq", {})
         .get("params", {})
         .get("pq_group", "X25519MLKEM768")
     )
-    if local.get("openssl_cli_supports_mlkem"):
+    if timed_out:
+        result["hybrid_pq"] = "not_run"
+    elif local.get("openssl_cli_supports_mlkem"):
         _rc, out, err = _crypto_run(
             base + ["-brief", "-tls1_3", "-groups", pq_group],
             runner=runner,
             timeout=CRYPTO_PROBE_TIMEOUT,
         )
         result["hybrid_pq"] = _crypto_parse_s_client(out)["outcome"] if not err else err
+        timed_out = err == "timeout"
     else:
         result["hybrid_pq"] = "client_cannot_test_pq"
     result["hybrid_pq_group_offered"] = pq_group
@@ -2579,17 +2605,34 @@ def _crypto_probe_tls(host, port, probe_kind, local, runner=None, now=None):
         ("tls1_1", ["-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0"]),
         ("rsa_kex_tls1_2", ["-tls1_2", "-cipher", "kRSA:@SECLEVEL=0"]),
     ):
+        if timed_out:
+            result[label] = "not_run"
+            continue
         _rc, out, err = _crypto_run(
             base + ["-brief"] + extra, runner=runner, timeout=CRYPTO_PROBE_TIMEOUT
         )
         result[label] = _crypto_parse_s_client(out)["outcome"] if not err else err
+        timed_out = err == "timeout"
     return result, certificate
 
 
 def _crypto_probe_ssh(host, port, runner=None):
     """Collect SSH host key types/sizes via ``ssh-keyscan`` (no auth)."""
-    cmd = ["ssh-keyscan", "-T", "5", "-p", str(port), host]
-    _rc, out, err = _crypto_run(cmd, runner=runner, timeout=CRYPTO_PROBE_TIMEOUT)
+    # "--" ends option parsing, so the host can never be read as an option.
+    cmd = [
+        "ssh-keyscan",
+        "-T",
+        str(_CRYPTO_SSH_KEYSCAN_TIMEOUT),
+        "-p",
+        str(port),
+        "--",
+        host,
+    ]
+    _rc, out, err = _crypto_run(
+        cmd,
+        runner=runner,
+        timeout=_CRYPTO_SSH_KEYSCAN_TIMEOUT + CRYPTO_PROBE_TIMEOUT,
+    )
     result = {
         "tool": "ssh-keyscan",
         "host_keys": [],
@@ -2644,12 +2687,13 @@ def _crypto_probe_ssh(host, port, runner=None):
     return result
 
 
-def _crypto_select_probe_targets(records, allowlist_text):
+def _crypto_select_probe_targets(records, allowlist_text, log=None):
     """Return records eligible for probing given the operator allowlist.
 
     ``allowlist_text`` is comma/space/newline-separated hostnames, or
     ``all`` for every discovered endpoint. Hosts not discovered from
-    configuration are NEVER probed, even if listed.
+    configuration are NEVER probed, even if listed. Entries that match no
+    discovered host are logged as a warning.
     """
     tokens = {
         t.strip().lower()
@@ -2670,6 +2714,14 @@ def _crypto_select_probe_targets(records, allowlist_text):
             rec["notes"].append("Host string rejected by safety filter; not probed.")
             continue
         targets.append(rec)
+    unmatched = tokens - {"all"} - {(r.get("host") or "").lower() for r in records}
+    if unmatched and log:
+        log(
+            "warning",
+            "Crypto probe allowlist entries match no discovered host (use bare "
+            "hostnames, not URLs or host:port): %s",
+            ", ".join(sorted(unmatched)),
+        )
     return targets
 
 
@@ -2767,7 +2819,8 @@ def _rule_classical_public_key(rec, params, local):
         if facts.get("quantum_vulnerable_key")
     ]
     for key in (rec.get("ssh") or {}).get("host_keys", []):
-        items.append(f"SSH host key: {key.get('type')}-{key.get('bits')}")
+        bits = key.get("bits")
+        items.append(f"SSH host key: {key.get('type')}" + (f"-{bits}" if bits else ""))
     return "; ".join(items) if items else None
 
 
@@ -2790,8 +2843,9 @@ def _rule_pq_downgrade_by_policy(rec, params, local):
         and probe.get("negotiated_group_is_pq") is False
     ):
         return (
-            f"endpoint supports hybrid PQ but default handshake negotiated "
-            f"{probe.get('negotiated_group')}"
+            f"endpoint supports hybrid PQ but the default handshake negotiated "
+            f"{probe.get('negotiated_group')} (server group preference or this "
+            f"worker's OpenSSL/crypto-policy settings)"
         )
     return None
 
@@ -2946,13 +3000,16 @@ def _crypto_build_posture(
     now=None,
     read_file=None,
     log=None,
+    clock=None,
 ):
     """Assemble the full ``crypto_posture`` report section.
 
     Pure orchestration over the helpers above; every external dependency is
-    injectable. ``log(level, msg, *args)`` is the Job's ``_emit_log``.
+    injectable. ``log(level, msg, *args)`` is the Job's ``_emit_log``;
+    ``clock`` is a monotonic seconds source for the probe budget.
     """
     log = log or (lambda *a, **k: None)
+    clock = clock or time.monotonic
     records = []
     for label, discover in (
         ("databases", lambda: _crypto_discover_databases(cfg)),
@@ -2975,11 +3032,13 @@ def _crypto_build_posture(
         "enabled": bool(probe_enabled),
         "allowlist": None,
         "probed": 0,
+        "failed": 0,
         "truncated": False,
+        "budget_exhausted": False,
     }
     if probe_enabled:
         probe_meta["allowlist"] = probe_allowlist or ""
-        targets = _crypto_select_probe_targets(endpoints, probe_allowlist)
+        targets = _crypto_select_probe_targets(endpoints, probe_allowlist, log=log)
         if not (probe_allowlist or "").strip():
             log(
                 "warning",
@@ -2993,7 +3052,15 @@ def _crypto_build_posture(
                     f"Exceeded CRYPTO_MAX_PROBED_ENDPOINTS ({CRYPTO_MAX_PROBED_ENDPOINTS})."
                 )
             targets = targets[:CRYPTO_MAX_PROBED_ENDPOINTS]
+        deadline = clock() + CRYPTO_PROBE_BUDGET
         for rec in targets:
+            if clock() >= deadline:
+                probe_meta["budget_exhausted"] = True
+                rec["mode"] = "probe_skipped"
+                rec["notes"].append(
+                    f"Probe budget of {CRYPTO_PROBE_BUDGET}s exhausted; not probed."
+                )
+                continue
             log(
                 "info",
                 "Crypto probe: %s %s:%s",
@@ -3016,10 +3083,16 @@ def _crypto_build_posture(
                         runner=runner,
                         now=now,
                     )
-                rec["mode"] = "probed"
-                probe_meta["probed"] += 1
+                result = rec["ssh"] if rec["probe_kind"] == "ssh" else rec["probe"]
+                if result.get("error"):
+                    rec["mode"] = "probe_error"
+                    probe_meta["failed"] += 1
+                else:
+                    rec["mode"] = "probed"
+                    probe_meta["probed"] += 1
             except Exception as exc:
                 rec["mode"] = "probe_error"
+                probe_meta["failed"] += 1
                 rec["notes"].append(f"probe error: {exc}")
     else:
         for rec in endpoints:
@@ -3120,7 +3193,7 @@ class UpgradeReadinessAssessment(Job):
         label="Crypto posture: run active TLS/SSH probes",
         description=(
             "Opt-in. Performs short openssl s_client / ssh-keyscan handshakes "
-            "(no authentication, no application data) against endpoints "
+            "(no authentication, credentials or queries) against endpoints "
             "discovered from Nautobot's own configuration. Leave off unless "
             "change control has approved outbound probes from the worker."
         ),
@@ -3192,12 +3265,9 @@ class UpgradeReadinessAssessment(Job):
         target_version = (
             _job_input(args, kwargs, "target_version") or DEFAULT_TARGET_VERSION
         )
-        crypto_probe_enabled = bool(
-            kwargs.get("crypto_probe_enabled", form_data.get("crypto_probe_enabled"))
-        )
-        crypto_probe_hosts = (
-            kwargs.get("crypto_probe_hosts", form_data.get("crypto_probe_hosts")) or ""
-        )
+        # Only a real ``True`` turns on outbound probes.
+        crypto_probe_enabled = _job_input(args, kwargs, "crypto_probe_enabled") is True
+        crypto_probe_hosts = _job_input(args, kwargs, "crypto_probe_hosts") or ""
 
         # Stored on the instance so every ``_get_*`` section can honour it
         # without changing their signatures. Only a real ``True`` enables full

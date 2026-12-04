@@ -19,6 +19,7 @@ from crypto_fixtures import (
     local_runner,
     make_cert,
     read_file_factory,
+    requires_cryptography,
     rules_of,
 )
 from job_loader import load_job_module
@@ -101,7 +102,7 @@ def _cfg():
     )
 
 
-def _build(cfg, runner, allowlist="all", models=None, enabled=True, full=False):
+def _build(cfg, runner, allowlist="all", models=None, enabled=True, full=False, **kw):
     return M._crypto_build_posture(
         cfg,
         get_model_factory(models or {}),
@@ -112,6 +113,7 @@ def _build(cfg, runner, allowlist="all", models=None, enabled=True, full=False):
         environ={},
         now=NOW,
         read_file=read_file_factory(),
+        **kw,
     )
 
 
@@ -131,6 +133,8 @@ class SafeHostTests(unittest.TestCase):
         self.assertFalse(M._crypto_safe_host("-oProxyCommand=touch /tmp/x"))
         self.assertFalse(M._crypto_safe_host("a b"))
         self.assertFalse(M._crypto_safe_host("host;rm"))
+        self.assertFalse(M._crypto_safe_host("host\n"))
+        self.assertFalse(M._crypto_safe_host("[2001:db8::1"))
         self.assertTrue(M._crypto_safe_host("mysql-vip.corp.example.com"))
         self.assertTrue(M._crypto_safe_host("10.1.2.3"))
         self.assertTrue(M._crypto_safe_host("2001:db8::1"))
@@ -203,6 +207,44 @@ class ProbeSelectionTests(unittest.TestCase):
         _build(types.SimpleNamespace(), runner, models=models)
         self.assertFalse(any(any("ProxyCommand" in a for a in c) for c in runner.calls))
 
+    def test_unmatched_allowlist_entries_logged(self):
+        logged = []
+        runner = local_runner(extra=[(has("s_client"), (OPENSSL_30_BRIEF_OK, 0))])
+        _build(
+            _cfg(),
+            runner,
+            allowlist="redis.corp, redis.corp:6380",
+            log=lambda level, msg, *args: logged.append((level, msg % args)),
+        )
+        warnings = [m for level, m in logged if level == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("redis.corp:6380", warnings[0])
+
+    def test_endpoint_cap_skips_the_rest(self):
+        models = {
+            "Webhook": [
+                types.SimpleNamespace(name=f"w{i}", payload_url=f"https://h{i}.corp/")
+                for i in range(M.CRYPTO_MAX_PROBED_ENDPOINTS + 3)
+            ]
+        }
+        runner = local_runner(extra=[(has("s_client"), (OPENSSL_30_BRIEF_OK, 0))])
+        report = _build(types.SimpleNamespace(), runner, models=models)
+        modes = [r["mode"] for r in report["endpoints"]]
+        self.assertTrue(report["probes"]["truncated"])
+        self.assertEqual(report["probes"]["probed"], M.CRYPTO_MAX_PROBED_ENDPOINTS)
+        self.assertEqual(modes.count("probe_skipped"), 3)
+
+    def test_budget_exhausted_skips_remaining_endpoints(self):
+        ticks = iter([0, 0, M.CRYPTO_PROBE_BUDGET])
+        runner = local_runner(extra=[(has("s_client"), (OPENSSL_30_BRIEF_OK, 0))])
+        report = _build(_cfg(), runner, clock=lambda: next(ticks))
+        self.assertTrue(report["probes"]["budget_exhausted"])
+        self.assertEqual(report["probes"]["probed"], 1)
+        self.assertEqual(
+            sorted(r["mode"] for r in report["endpoints"]),
+            ["probe_skipped", "probed"],
+        )
+
     def test_probe_argv_uses_host_not_url(self):
         runner = local_runner(extra=[(has("s_client"), (OPENSSL_30_BRIEF_OK, 0))])
         report = _build(_cfg(), runner, allowlist="redis.corp", full=True)
@@ -212,6 +254,7 @@ class ProbeSelectionTests(unittest.TestCase):
 
 
 class TlsProbeTests(unittest.TestCase):
+    @requires_cryptography
     def test_pq_downgrade_legacy_and_krsa_flags(self):
         pem, _ = make_cert(key_size=2048, days_valid=-5)
         extra = [
@@ -284,6 +327,42 @@ class TlsProbeTests(unittest.TestCase):
             self.assertTrue(
                 all(r["probe"]["error"] == label for r in report["endpoints"])
             )
+            self.assertTrue(
+                all(r["mode"] == "probe_error" for r in report["endpoints"])
+            )
+            self.assertEqual(report["probes"]["probed"], 0)
+            self.assertEqual(report["probes"]["failed"], 2)
+
+    def test_timeout_skips_remaining_handshakes(self):
+        runner = FakeRunner(
+            [
+                (has("s_client", "-brief", "-tls1"), (OPENSSL_30_BRIEF_OK, 0)),
+                (
+                    has("s_client", "-brief", "-groups"),
+                    (subprocess.TimeoutExpired("openssl", 10), None),
+                ),
+                (has("s_client", "-brief"), (OPENSSL_30_BRIEF_OK, 0)),
+            ]
+            + local_runner().routes
+        )
+        result, _ = M._crypto_probe_tls(
+            "redis.corp", 6380, "tls", {"openssl_cli_supports_mlkem": True}, runner
+        )
+        self.assertEqual(result["hybrid_pq"], "timeout")
+        for label in ("tls1_0", "tls1_1", "rsa_kex_tls1_2"):
+            self.assertEqual(result[label], "not_run")
+        self.assertFalse(any("-tls1" in c for c in runner.calls))
+
+    def test_no_sni_for_ip_literals(self):
+        for host, sni in (
+            ("10.1.2.3", False),
+            ("2001:db8::abcd", False),
+            ("db.corp", True),
+        ):
+            with self.subTest(host=host):
+                runner = FakeRunner([(has("s_client"), (OPENSSL_PROTOCOL_ALERT, 1))])
+                M._crypto_probe_tls(host, 443, "tls", {}, runner)
+                self.assertEqual("-servername" in runner.calls[0], sni)
 
     def test_probe_timeout_is_passed(self):
         seen = []
@@ -320,6 +399,7 @@ class SshProbeTests(unittest.TestCase):
         )
         return report["endpoints"][0], runner
 
+    @requires_cryptography
     def test_weak_rsa_host_key(self):
         rec, runner = self._probe(
             "SSH-2.0-OpenSSH_8.7", [("ssh-rsa", _ssh_rsa_pub(1024))]
@@ -332,7 +412,7 @@ class SshProbeTests(unittest.TestCase):
         self.assertIn("classical_public_key", rules_of(rec))
         keyscan_call = next(c for c in runner.calls if c[0] == "ssh-keyscan")
         self.assertEqual(
-            keyscan_call, ["ssh-keyscan", "-T", "5", "-p", "22", "gitlab.corp"]
+            keyscan_call, ["ssh-keyscan", "-T", "5", "-p", "22", "--", "gitlab.corp"]
         )
 
     def test_banner_heuristic(self):
@@ -354,6 +434,15 @@ class SshProbeTests(unittest.TestCase):
 class RuleTableTests(unittest.TestCase):
     def test_every_rule_has_predicate(self):
         self.assertEqual(set(M.CRYPTO_FLAG_RULES), set(M._CRYPTO_RULE_PREDICATES))
+
+    def test_ssh_key_without_bit_size_has_no_suffix(self):
+        rec = {
+            "ssh": {"host_keys": [{"type": "sk-ssh-ed25519@openssh.com", "bits": None}]}
+        }
+        self.assertEqual(
+            M._rule_classical_public_key(rec, {}, {}),
+            "SSH host key: sk-ssh-ed25519@openssh.com",
+        )
 
 
 class JobWrapperTests(unittest.TestCase):

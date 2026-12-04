@@ -55,7 +55,14 @@ The code follows the existing file's conventions:
 | `crypto_probe_hosts` | TextVar | `""` | Hostnames to probe (comma/space/newline separated), or `all` for every discovered endpoint. If this is empty while probes are enabled, nothing is probed and a warning is logged |
 
 A host that was not discovered from configuration is **never** probed, even if
-it is on the allowlist. The Job cannot be turned into a port scanner.
+it is on the allowlist. Allowlist entries must be bare hostnames or IP
+addresses; entries that match no discovered host are logged as a warning.
+
+`all` probes every discovered endpoint, and discovery includes Webhook,
+GitRepository and ExternalIntegration URLs. Anyone who can edit those objects
+can therefore choose a host:port that a later `all` run will connect to, and
+see whether it answered. Prefer an explicit list of hostnames where that
+matters.
 
 ## What is discovered (configuration only)
 
@@ -91,7 +98,9 @@ network.
 ## Active probes (opt-in)
 
 For each eligible TLS endpoint, the system `openssl s_client` runs up to six
-short handshakes. No application data is sent and nothing authenticates:
+short handshakes. Nothing authenticates and no credentials or queries are sent.
+StartTLS endpoints see only the protocol's TLS upgrade request (SMTP `EHLO` /
+`STARTTLS`, the PostgreSQL `SSLRequest` and so on):
 
 | # | Command shape | Records |
 |---|---------------|---------|
@@ -104,9 +113,10 @@ short handshakes. No application data is sent and nothing authenticates:
 Results are `accepted`, `rejected`, `untested_client` (the client could not
 offer it, e.g. because of FIPS or policy) or `unreachable`. Tests 4–6 lower the
 **client's** security level so that a refusal reflects the server. Each
-handshake has a 10 s timeout (`CRYPTO_PROBE_TIMEOUT`).
+handshake has a 10 s timeout (`CRYPTO_PROBE_TIMEOUT`). After a timeout the
+endpoint's remaining handshakes are recorded as `not_run` instead of attempted.
 
-For SSH Git remotes, `ssh-keyscan -T 5 -p <port> <host>` collects host key types
+For SSH Git remotes, `ssh-keyscan -T 5 -p <port> -- <host>` collects host key types
 and sizes (RSA sizes are decoded from the key blob) and the version banner.
 Server PQ KEX support is a **heuristic**, inferred from the banner and labelled
 as such in `server_pq_kex_basis`:
@@ -126,7 +136,10 @@ Safety measures:
   list. A `remote_url` such as `ssh://-oProxyCommand=…` is refused and marked
   `probe_skipped`. URLs and credentials never appear in argv; only host and
   port do.
-- At most `CRYPTO_MAX_PROBED_ENDPOINTS` (50) endpoints are probed per run.
+- At most `CRYPTO_MAX_PROBED_ENDPOINTS` (50) endpoints are probed per run, and
+  all probes share a `CRYPTO_PROBE_BUDGET` (180 s) wall-clock budget so the Job
+  stays inside Celery's task time limit. Endpoints not started within the
+  budget are `probe_skipped`, and `probes.budget_exhausted` is set.
 - Each probe logs one info line (`Crypto probe: starttls:mysql host:3306`), so a
   SOC can match the traffic to the Job run.
 
@@ -150,7 +163,7 @@ by editing this one dict in the Job file rather than the predicate logic. Each r
 | `classical_public_key` | info | **RSA/ECC inventory line**: cert or SSH host key uses RSA, ECDSA, EdDSA or DSA |
 | `saml_sha1_algorithm` | high | SAML security config requests SHA-1 |
 | `endpoint_no_hybrid_pq` | medium | probe: endpoint refused `pq_group` (default `X25519MLKEM768`; set `SecP384r1MLKEM1024` for CNSA 2.0 / ML-KEM-1024) |
-| `pq_downgrade_by_policy` | medium | probe: endpoint accepts hybrid PQ, but the default handshake (local OpenSSL config and crypto policy) negotiated a classical group |
+| `pq_downgrade_by_policy` | medium | probe: endpoint accepts hybrid PQ, but the default handshake negotiated a classical group. The cause is either the server's group preference or this worker's OpenSSL config and crypto policy |
 | `pq_untestable_client` | info | local `openssl` CLI is older than 3.5 |
 | `ssh_host_key_weak` | high | probe: `ssh-dss`, or `ssh-rsa` < `min_rsa_bits` |
 | `local_openssl_lacks_pq` | medium | Python's linked OpenSSL < `min_version` (3.5), so Nautobot's own clients can't negotiate ML-KEM |
@@ -175,7 +188,7 @@ records the thresholds it was produced with.
     "endpoints_hybrid_pq_confirmed": 1,
     "endpoints_hybrid_pq_refused": 4
   },
-  "probes": {"enabled": true, "allowlist": "all", "probed": 6, "truncated": false},
+  "probes": {"enabled": true, "allowlist": "all", "probed": 6, "failed": 0, "truncated": false, "budget_exhausted": false},
   "local_posture": {
     "scope_note": "Reflects ONLY the Nautobot worker that executed this Job.",
     "python_version": "3.12.9",
