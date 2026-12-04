@@ -10,8 +10,6 @@ from job_loader import load_job_module
 
 M = load_job_module()
 
-SECRETS = ("user", "pass", "p@ss", "S3cr3t", "ghp_TOKEN", "oauth2", "git@")
-
 
 class RedactUrlTests(unittest.TestCase):
     # (input, host_only, full)
@@ -84,6 +82,32 @@ class RedactUrlTests(unittest.TestCase):
             "https://<redacted>",
             "https://<redacted>",
         ),
+        # Unencoded "/", "?" or "#" in an all-digit password: the cut-short
+        # authority looks like host:port, so it must still be redacted.
+        (
+            "https://user:1234/ss@host.example.com/x",
+            "https://<redacted>",
+            "https://<redacted>",
+        ),
+        (
+            "https://user:1234?x@host.example.com/x",
+            "https://<redacted>",
+            "https://<redacted>",
+        ),
+        (
+            "https://u:123#a@host.example.com/",
+            "https://<redacted>",
+            "https://<redacted>",
+        ),
+        # "@" later in a path is not userinfo.
+        (
+            "https://h.example.com/x/a@b",
+            "https://h.example.com",
+            "https://h.example.com/x/a@b",
+        ),
+        # Malformed: protocol-relative and single-slash scheme.
+        ("//user:pw@host.example.com/x", "<redacted>", "<redacted>"),
+        ("http:/user:pw@host.example.com/x", "<redacted>", "<redacted>"),
         ("not a url at all", "<redacted>", "<redacted>"),
         # Empty-ish.
         ("", "", ""),
@@ -98,13 +122,28 @@ class RedactUrlTests(unittest.TestCase):
                 self.assertEqual(M._redact_url(raw, include_full=False), host_only)
                 self.assertEqual(M._redact_url(raw, include_full=True), full)
 
+    # (input, secret that must not appear in either mode)
+    LEAK_CASES = (
+        ("https://user:S3cr3t@hooks.example.com/x", "S3cr3t"),
+        ("https://user:p@ss@git.example.com/org/repo.git", "p@ss"),
+        ("https://ghp_TOKEN@github.com/org/repo.git", "ghp_TOKEN"),
+        ("http://u:pass@[::1]/x", "pass"),
+        ("user:pass@hooks.example.com/path", "pass"),
+        ("u:p@ss@redis.example.com:6380/0", "p@ss"),
+        ("https://user:pa/ss@host.example.com/x", "pa/ss"),
+        ("https://user:1234/ss@host.example.com/x", "1234"),
+        ("https://user:1234?x@host.example.com/x", "1234"),
+        ("https://u:123#a@host.example.com/", "123"),
+        ("//user:pw@host.example.com/x", "pw"),
+        ("http:/user:pw@host.example.com/x", "pw"),
+        ("redis://:R3d1sPw@redis.example.com:6379/0", "R3d1sPw"),
+    )
+
     def test_userinfo_never_survives_either_mode(self):
-        for raw, _, _ in self.CASES:
+        for raw, secret in self.LEAK_CASES:
             for mode in (False, True):
-                out = M._redact_url(raw, include_full=mode) or ""
-                for secret in ("S3cr3t", "ghp_TOKEN", "p@ss", "u:pass", "user:"):
-                    with self.subTest(raw=raw, mode=mode, secret=secret):
-                        self.assertNotIn(secret, out)
+                with self.subTest(raw=raw, mode=mode):
+                    self.assertNotIn(secret, M._redact_url(raw, include_full=mode))
 
     def test_non_string_input(self):
         self.assertEqual(M._redact_url(12345), "12345")
@@ -194,11 +233,26 @@ class JobSectionTests(unittest.TestCase):
         self.assertEqual(finding["hits"][0]["url"], "/api/dcim/sites/")
         self.assertEqual(finding["payload_url"], "https://nb.example.com")
 
-    def test_url_detail_default_is_host_only(self):
+    def test_url_defaults_to_host_only_when_input_unset(self):
         job = M.UpgradeReadinessAssessment()
         self.assertEqual(
             job._url("https://a:b@h.example.com/p"), "https://h.example.com"
         )
+
+
+class JobInputTests(unittest.TestCase):
+    def test_reads_2x_kwargs_and_1x_form_data(self):
+        cases = (
+            ((), {"include_full_urls": True}, True),
+            (({"include_full_urls": True}, False), {}, True),
+            ((), {}, None),
+            (({}, False), {}, None),
+            # 2.x kwargs win over any positional value.
+            (({"include_full_urls": True},), {"include_full_urls": False}, False),
+        )
+        for args, kwargs, expected in cases:
+            with self.subTest(args=args, kwargs=kwargs):
+                self.assertIs(M._job_input(args, kwargs, "include_full_urls"), expected)
 
 
 if __name__ == "__main__":

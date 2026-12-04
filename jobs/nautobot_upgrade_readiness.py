@@ -288,6 +288,34 @@ _URL_SCP_RE = re.compile(
     r"^(?:[^@\s/:]+@)?(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(?P<path>(?!//).*)$",
     re.DOTALL,
 )
+# Scheme-less "[user@]host:port[/path]": a numeric port, not an scp path.
+_URL_BARE_HOSTPORT_RE = re.compile(
+    r"^(?:[^@\s/]+@)?(\[[0-9A-Fa-f:.]+\]:\d+|[^@\s/:\[\]]+:\d+)(/.*)?$",
+    re.DOTALL,
+)
+
+
+def _job_input(args, kwargs, name):
+    """Return Job input ``name`` from 2.x kwargs or 1.x positional form data.
+
+    Nautobot 1.x calls ``run(data, commit)`` with the form as a dict; 2.x
+    passes each field as a keyword argument. Missing inputs return ``None``.
+    """
+    if name in kwargs:
+        return kwargs[name]
+    if args and isinstance(args[0], dict):
+        return args[0].get(name)
+    return None
+
+
+def _first_segment_has_at(text):
+    """Return True if the first ``/``, ``?`` or ``#`` delimited segment of ``text`` holds an ``@``.
+
+    Leading delimiters are skipped. An ``@`` there means an unencoded ``/``,
+    ``?`` or ``#`` inside a password cut the authority short, so what looks
+    like a path is really the rest of the userinfo.
+    """
+    return "@" in re.split(r"[/?#]", text.lstrip("/?#"), maxsplit=1)[0]
 
 
 def _redact_url(url, include_full=False):
@@ -305,7 +333,9 @@ def _redact_url(url, include_full=False):
       * Strings with no scheme render as ``host[:port]`` / the stripped
         string; local paths as ``<local-path>`` / the path.
       * Anything whose authority can't be parsed unambiguously becomes
-        ``<redacted>`` in both modes.
+        ``<redacted>`` in both modes. That includes a password containing an
+        unencoded ``/``, ``?`` or ``#`` (``https://u:1234/x@host``) and
+        protocol-relative ``//user:pw@host`` strings.
     """
     if url is None:
         return None
@@ -318,22 +348,23 @@ def _redact_url(url, include_full=False):
         scheme, netloc, rest = match.groups()
         scheme = scheme.lower()
         hostport = netloc.rpartition("@")[2]
-        if hostport and not _URL_HOSTPORT_RE.match(hostport):
+        ambiguous = "@" not in netloc and _first_segment_has_at(rest)
+        if ambiguous or (hostport and not _URL_HOSTPORT_RE.match(hostport)):
             return f"{scheme}://{_REDACTED}"
         base = f"{scheme}://{hostport}"
         return base + rest if include_full else base
 
+    if text.startswith("//"):
+        return _REDACTED
     if text.startswith(("/", ".", "~")):
         return text if include_full else "<local-path>"
 
     # "host:6379" / "host:8080/x" — host and numeric port, not an scp path.
-    host_port = re.match(
-        r"^(?:[^@\s/]+@)?(\[[0-9A-Fa-f:.]+\]:\d+|[^@\s/:\[\]]+:\d+)(/.*)?$",
-        text,
-        re.DOTALL,
-    )
+    host_port = _URL_BARE_HOSTPORT_RE.match(text)
     if host_port:
-        if not _URL_HOSTPORT_RE.match(host_port.group(1)):
+        if not _URL_HOSTPORT_RE.match(host_port.group(1)) or _first_segment_has_at(
+            host_port.group(2) or ""
+        ):
             return _REDACTED
         return (
             host_port.group(1) + (host_port.group(2) or "")
@@ -344,14 +375,18 @@ def _redact_url(url, include_full=False):
     # scp-style, unless the "path" carries an "@" in its first segment: then
     # the string is really "user:password@host/..." and the ":" is userinfo.
     scp = _URL_SCP_RE.match(text)
-    if scp and "@" not in scp.group("path").split("/", 1)[0]:
+    if scp and not _first_segment_has_at(scp.group("path")):
         host = scp.group("host")
         return f"{host}:{scp.group('path')}" if include_full else f"ssh://{host}"
 
     # No scheme: "[user@]host[/path]".
     head, sep, tail = text.partition("/")
     hostport = head.rpartition("@")[2]
-    if hostport and _URL_HOSTPORT_RE.match(hostport):
+    if (
+        hostport
+        and _URL_HOSTPORT_RE.match(hostport)
+        and not _first_segment_has_at(tail)
+    ):
         return hostport + sep + tail if include_full else hostport
     return _REDACTED
 
@@ -1167,19 +1202,14 @@ class UpgradeReadinessAssessment(Job):
         # --- Pull target_version from either 1.x form-data or 2.x kwargs ---
         # 1.x delivers the form as ``data`` (positional); 2.x delivers each
         # field as a named kwarg. Accept both.
-        target_version = kwargs.get("target_version")
-        if target_version is None and args:
-            data = args[0] if isinstance(args[0], dict) else {}
-            target_version = data.get("target_version")
-        target_version = target_version or DEFAULT_TARGET_VERSION
-
-        # Same 1.x/2.x dual convention for the URL-detail switch. Stored on
-        # the instance so every ``_get_*`` section can honour it without
-        # changing their signatures.
-        form_data = args[0] if args and isinstance(args[0], dict) else {}
-        self._include_full_urls = bool(
-            kwargs.get("include_full_urls", form_data.get("include_full_urls"))
+        target_version = (
+            _job_input(args, kwargs, "target_version") or DEFAULT_TARGET_VERSION
         )
+
+        # Stored on the instance so every ``_get_*`` section can honour it
+        # without changing their signatures. Only a real ``True`` enables full
+        # URLs, so any unexpected value falls back to redacting.
+        self._include_full_urls = _job_input(args, kwargs, "include_full_urls") is True
 
         results = {
             # Which URL rendering every section used (see ``_redact_url``).
