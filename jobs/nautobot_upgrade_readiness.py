@@ -42,6 +42,8 @@ What the report covers (mirrors the method ordering below)
   I. Feature audits (dynamic groups, saved views, permission constraints,
      GraphQL queries)
   J. Retention metrics (ObjectChange/JobResult volumes)
+  K. Crypto posture (TLS/SSH endpoint inventory from configuration, local
+     OpenSSL / crypto-policy posture, PQ-readiness flags)
 
 ---------------------------------------------------------------------------
 Deprecated-pattern catalogs
@@ -1085,6 +1087,1454 @@ for _dep in REMOVED_DEPENDENCIES:
 
 
 # ============================================================================
+#                     CRYPTO POSTURE (TLS / SSH INVENTORY)
+# ============================================================================
+# Section T of the report. Answers "which TLS/SSH endpoints is this Nautobot
+# installation configured to talk to, and which of them still depend on
+# classical (RSA/ECC-only) cryptography?" — the RSA/ECC inventory customers are
+# being asked for as part of post-quantum (PQC) migration planning.
+#
+# Two layers, neither of which opens a network connection:
+#   1. Discovery: endpoints are read from Django settings and from a handful
+#      of Nautobot models. Raw URLs are held only in memory and pass through
+#      ``_redact_url`` before they reach the report (userinfo always removed;
+#      path/query only when ``include_full_urls`` is ticked).
+#   2. Local posture: OpenSSL / Python / OpenSSH versions, system crypto
+#      policy and FIPS mode of *the worker this Job runs on*. Shells out to
+#      local version/policy commands with short timeouts; every tool is
+#      optional.
+#
+# Everything in this block is a pure function that takes its inputs as
+# arguments (settings object, subprocess runner, "now") so it can be
+# unit-tested without Nautobot.
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# Flag rules. Data-driven so customers can tune severities / thresholds or
+# disable a rule without touching the evaluation code. Each key maps to a
+# predicate in ``_CRYPTO_RULE_PREDICATES`` further down.
+#
+#   enabled   — set False to suppress the rule entirely
+#   severity  — one of CRYPTO_SEVERITIES
+#   scope     — "endpoint" (evaluated per endpoint record) or "local"
+#               (evaluated once against the worker's local posture)
+#   params    — rule-specific thresholds
+# ----------------------------------------------------------------------------
+CRYPTO_SEVERITIES = ("critical", "high", "medium", "info")
+
+CRYPTO_FLAG_RULES = {
+    # --- transport ---------------------------------------------------------
+    "plaintext_transport": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {"ignore_loopback": True},
+        "description": "Endpoint is configured without TLS (redis://, ldap:// "
+        "without StartTLS, DB without TLS options, http://, plain SMTP/syslog).",
+    },
+    "tls_opportunistic": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "endpoint",
+        "params": {"ignore_loopback": True},
+        "description": "TLS is attempted but not required (e.g. sslmode=prefer, "
+        "ssl_mode=PREFERRED) — an active attacker can strip it.",
+    },
+    "tls_verification_disabled": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "endpoint",
+        "params": {"ignore_loopback": True},
+        "description": "Certificate verification is disabled for this client "
+        "connection (ssl_verification/verify_ssl False, sslmode=require, "
+        "ssl_cert_reqs=none, LDAP TLS_REQUIRE_CERT never).",
+    },
+    # --- certificates ------------------------------------------------------
+    "cert_rsa_key_too_small": {
+        "enabled": True,
+        "severity": "critical",
+        "scope": "endpoint",
+        "params": {"min_rsa_bits": 2048},
+        "description": "Certificate RSA key is below the minimum size.",
+    },
+    "cert_sha1_signature": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {},
+        "description": "Certificate is signed with SHA-1 (or MD5).",
+    },
+    "cert_expired": {
+        "enabled": True,
+        "severity": "critical",
+        "scope": "endpoint",
+        "params": {},
+        "description": "Certificate is past its notAfter date.",
+    },
+    "cert_expiring_soon": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "endpoint",
+        "params": {"days": 30},
+        "description": "Certificate expires within the configured window.",
+    },
+    "classical_public_key": {
+        "enabled": True,
+        "severity": "info",
+        "scope": "endpoint",
+        "params": {},
+        "description": "RSA/ECC inventory item: a certificate uses a "
+        "quantum-vulnerable public-key algorithm (RSA, ECDSA, EdDSA, DSA).",
+    },
+    "saml_sha1_algorithm": {
+        "enabled": True,
+        "severity": "high",
+        "scope": "endpoint",
+        "params": {},
+        "description": "SAML security config requests a SHA-1 signature or "
+        "digest algorithm.",
+    },
+    # --- local worker posture ----------------------------------------------
+    "local_openssl_lacks_pq": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "local",
+        "params": {"min_version": [3, 5]},
+        "description": "Python's linked OpenSSL predates ML-KEM support, so "
+        "Nautobot's own outbound TLS (DB, Redis, Vault, webhooks) cannot "
+        "negotiate hybrid PQ from this worker.",
+    },
+    "local_policy_lacks_pq_subpolicy": {
+        "enabled": True,
+        "severity": "medium",
+        "scope": "local",
+        # RHEL 9.7 introduced an opt-in PQ subpolicy
+        # (``update-crypto-policies --set DEFAULT:PQ``, also FIPS:PQ etc.);
+        # from RHEL 10.1 the DEFAULT policy prefers hybrid ML-KEM by itself,
+        # so the rule stops applying there.
+        "params": {
+            "applies_from": [9, 7],
+            "applies_before": [10, 1],
+            "pq_subpolicies": ["PQ"],
+            # Tolerated so hosts already on the older/test name aren't
+            # flagged; not a recommendation.
+            "tolerated_aliases": ["TEST-PQ"],
+        },
+        "description": "RHEL-family host (9.7 <= version < 10.1) where ML-KEM is "
+        "available but the system crypto policy has no PQ subpolicy enabled.",
+    },
+    "local_cannot_observe_live_groups": {
+        "enabled": True,
+        "severity": "info",
+        "scope": "local",
+        "params": {},
+        "description": "Python < 3.15 has no ssl.SSLSocket.group(); the groups "
+        "Nautobot actually negotiates on live connections cannot be observed "
+        "in-process.",
+    },
+}
+
+# What this section structurally cannot see. Emitted verbatim in the report so
+# the reader never mistakes "not flagged" for "verified safe".
+CRYPTO_LIMITATIONS = [
+    (
+        "Discovery reads configuration only. What an endpoint can actually "
+        "negotiate (protocols, groups, certificates served) is not tested."
+    ),
+    (
+        "Inbound client TLS (browsers/API clients -> Nautobot) usually terminates "
+        "at a load balancer or NGINX in front of Nautobot; this Job cannot see "
+        "that configuration. Assess the LB/NGINX listener separately."
+    ),
+    (
+        "Groups actually negotiated on live Nautobot traffic are not observable "
+        "in-process on Python < 3.15 (no ssl.SSLSocket.group())."
+    ),
+    (
+        "Server-side posture of Redis, MySQL/PostgreSQL, Vault, LDAP, etc. is not "
+        "visible from client configuration."
+    ),
+    (
+        "Local posture reflects ONLY the worker that executed this Job. Other "
+        "web/worker/scheduler VMs may run different OS, OpenSSL, crypto policy "
+        "or FIPS settings — run the Job on each worker queue or inspect them."
+    ),
+    (
+        "Host-level forwarders (e.g. rsyslog -> Splunk), OS package repositories, "
+        "and outbound proxies are configured outside Nautobot and are not "
+        "discovered."
+    ),
+]
+
+# Default ports per scheme for URL-shaped settings with no explicit port.
+_CRYPTO_DEFAULT_PORTS = {
+    "https": 443,
+    "http": 80,
+    "ssh": 22,
+    "git": 9418,
+    "ldap": 389,
+    "ldaps": 636,
+    "redis": 6379,
+    "rediss": 6379,
+    "sentinel": 26379,
+    "sentinels": 26379,
+    "mysql": 3306,
+    "postgres": 5432,
+    "postgresql": 5432,
+    "smtp": 25,
+    "smtps": 465,
+    "amqp": 5672,
+    "amqps": 5671,
+}
+
+# Schemes that imply TLS from the first byte vs. those that are plaintext.
+_CRYPTO_TLS_SCHEMES = {"https", "ldaps", "rediss", "sentinels", "smtps", "amqps"}
+_CRYPTO_PLAINTEXT_SCHEMES = {"http", "ldap", "redis", "sentinel", "smtp", "amqp", "git"}
+
+_CRYPTO_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "ip6-localhost"}
+
+# Post-quantum SSH key-exchange name fragments (``ssh -Q kex``).
+_CRYPTO_PQ_SSH_KEX_MARKERS = ("mlkem", "sntrup")
+
+# Timeout (seconds) for local version/policy commands.
+_CRYPTO_LOCAL_TIMEOUT = 5
+
+
+def _crypto_is_loopback(host):
+    """Return True for loopback hostnames/addresses."""
+    host = (host or "").strip("[]").lower()
+    return host in _CRYPTO_LOOPBACK_HOSTS or host.startswith("127.")
+
+
+def _crypto_parse_url(url):
+    """Split a URL-ish string into ``(scheme, host, port)`` with no secrets.
+
+    Handles normal URLs (``https://user:pw@host:8443/path?token=x``) and
+    scp-style Git remotes (``git@github.com:org/repo.git``). Userinfo, path,
+    query and fragment are discarded. Returns ``None`` if no host is found.
+    """
+    if not url or not isinstance(url, str):
+        return None
+    url = url.strip()
+    if "://" not in url:
+        # scp-like: [user@]host:path  (no scheme). Treated as SSH.
+        match = re.match(r"^(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9_.-]+):(?!//)", url)
+        if match:
+            return ("ssh", match.group("host"), 22)
+        return None
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        host = parts.hostname
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+    except Exception:
+        return None
+    if scheme in ("unix", "redis+socket"):
+        return (scheme, "local-socket", None)
+    if not host:
+        return None
+    if port is None:
+        port = _CRYPTO_DEFAULT_PORTS.get(scheme)
+    return (scheme, host, port)
+
+
+def _crypto_compose_url(scheme, host, port):
+    """Build ``scheme://host[:port]`` for endpoints defined by parts, not URLs."""
+    if not host or not scheme:
+        return None
+    shown_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{scheme}://{shown_host}:{port}" if port else f"{scheme}://{shown_host}"
+
+
+def _crypto_endpoint(
+    source, category, scheme, host, port, transport, raw_url=None, **extra
+):
+    """Return a new endpoint record with the common schema populated.
+
+    ``transport`` is one of: ``tls`` (TLS from first byte), ``starttls``,
+    ``tls_opportunistic``, ``plaintext``, ``local_socket``, ``ssh``,
+    ``unknown``, ``not_applicable``. ``probe_kind`` (in ``extra``) names the
+    handshake that would exercise the endpoint (``tls``,
+    ``starttls:<proto>``, ``ssh``). Discovery never connects; the field
+    only describes how the endpoint *would* be exercised.
+
+    ``raw_url`` is kept in the private ``_raw_urls`` list and rendered by
+    ``_crypto_finalize_urls`` before the record leaves the module.
+    """
+    if raw_url is None and transport != "local_socket":
+        raw_url = _crypto_compose_url(scheme, host, port)
+    record = {
+        "sources": [source],
+        "category": category,
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "url": None,
+        "transport": transport,
+        "tls_verify": None,
+        "probe_kind": None,
+        "mode": "discovery_only",
+        "configured_certificate": None,
+        "notes": [],
+        "flags": [],
+        "_raw_urls": [raw_url] if raw_url else [],
+    }
+    record.update(extra)
+    return record
+
+
+def _crypto_transport_for_scheme(scheme):
+    """Map a URL scheme to (transport, probe_kind)."""
+    if scheme in _CRYPTO_TLS_SCHEMES:
+        return "tls", "tls"
+    if scheme == "ssh":
+        return "ssh", "ssh"
+    if scheme == "ldap":
+        # Plain LDAP may still support StartTLS on the same port.
+        return "plaintext", "starttls:ldap"
+    if scheme in _CRYPTO_PLAINTEXT_SCHEMES:
+        return "plaintext", None
+    if scheme in ("unix", "redis+socket", "file"):
+        return "local_socket", None
+    return "unknown", None
+
+
+def _crypto_endpoint_from_url(source, category, url, **extra):
+    """Build an endpoint record from a URL, or ``None`` if unparseable."""
+    parsed = _crypto_parse_url(url)
+    if parsed is None:
+        return None
+    scheme, host, port = parsed
+    transport, probe_kind = _crypto_transport_for_scheme(scheme)
+    extra.setdefault("probe_kind", probe_kind)
+    return _crypto_endpoint(
+        source, category, scheme, host, port, transport, raw_url=url, **extra
+    )
+
+
+# ---------------------------------------------------------------------------
+# Discovery — every function takes a settings-like object (``cfg``) and
+# returns a list of endpoint records. All lookups are guarded with getattr /
+# isinstance so missing or unusual settings never raise.
+# ---------------------------------------------------------------------------
+
+
+def _crypto_discover_databases(cfg):
+    """DATABASES: engine, host, port and whether TLS is required/optional/off."""
+    found = []
+    databases = getattr(cfg, "DATABASES", None)
+    if not isinstance(databases, dict):
+        return found
+    for alias, db in databases.items():
+        if not isinstance(db, dict):
+            continue
+        engine = str(db.get("ENGINE", "") or "")
+        host = str(db.get("HOST", "") or "")
+        options = db.get("OPTIONS") or {}
+        if not isinstance(options, dict):
+            options = {}
+        source = f"settings.DATABASES.{alias}"
+        if "mysql" in engine:
+            scheme, default_port, starttls = "mysql", 3306, "mysql"
+        elif "postgres" in engine:
+            scheme, default_port, starttls = "postgres", 5432, "postgres"
+        else:
+            found.append(
+                _crypto_endpoint(
+                    source,
+                    "database",
+                    engine or "unknown",
+                    host or None,
+                    None,
+                    "unknown",
+                )
+            )
+            continue
+        try:
+            port = int(db.get("PORT") or default_port)
+        except (TypeError, ValueError):
+            port = default_port
+        if (
+            not host
+            or host.startswith("/")
+            or (scheme == "mysql" and host == "localhost")
+        ):
+            # Unix socket (PostgreSQL "/var/run/..." or empty HOST; the MySQL
+            # client library treats "localhost" as the local socket).
+            found.append(
+                _crypto_endpoint(
+                    source,
+                    "database",
+                    scheme,
+                    host or "local-socket",
+                    None,
+                    "local_socket",
+                    engine=engine,
+                )
+            )
+            continue
+
+        transport, verify = "plaintext", None
+        tls_options_present = []
+        if scheme == "postgres":
+            sslmode = str(options.get("sslmode", "") or "").lower()
+            if sslmode:
+                tls_options_present.append(f"sslmode={sslmode}")
+            if sslmode in ("verify-ca", "verify-full"):
+                transport, verify = "starttls", True
+            elif sslmode == "require":
+                transport, verify = "starttls", False
+            elif sslmode in ("prefer", "allow", ""):
+                # libpq's default is "prefer": TLS if the server offers it.
+                transport = "tls_opportunistic"
+            elif sslmode == "disable":
+                transport = "plaintext"
+        else:
+            ssl_mode = str(options.get("ssl_mode", "") or "").upper()
+            ssl_opts = options.get("ssl")
+            if ssl_mode:
+                tls_options_present.append(f"ssl_mode={ssl_mode}")
+            if isinstance(ssl_opts, dict) and ssl_opts:
+                # Report option NAMES only (ca/cert/key paths are not needed).
+                tls_options_present.append("ssl={" + ",".join(sorted(ssl_opts)) + "}")
+            if ssl_mode in ("VERIFY_CA", "VERIFY_IDENTITY"):
+                transport, verify = "starttls", True
+            elif ssl_mode == "REQUIRED":
+                transport, verify = "starttls", False
+            elif ssl_mode == "DISABLED":
+                transport = "plaintext"
+            elif isinstance(ssl_opts, dict) and ssl_opts:
+                transport = "starttls"
+                verify = bool(ssl_opts.get("ca") or ssl_opts.get("check_hostname"))
+            elif ssl_mode == "PREFERRED":
+                transport = "tls_opportunistic"
+            # else: no TLS options at all -> plaintext (mysqlclient default
+            # may opportunistically use TLS, but nothing *requires* it).
+        found.append(
+            _crypto_endpoint(
+                source,
+                "database",
+                scheme,
+                host,
+                port,
+                transport,
+                tls_verify=verify,
+                probe_kind=f"starttls:{starttls}",
+                engine=engine,
+                tls_options=tls_options_present,
+            )
+        )
+    return found
+
+
+def _crypto_redis_urls(value):
+    """Yield URL strings from a Redis/Celery location setting (str or list)."""
+    if isinstance(value, str):
+        # Kombu allows "sentinel://a:26379;sentinel://b:26379".
+        for piece in re.split(r"[;,\s]+", value):
+            if piece:
+                yield piece
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, str):
+                yield item
+
+
+def _crypto_redis_verify(opts):
+    """Return False if a redis-py/kombu option dict disables cert checks."""
+    if not isinstance(opts, dict):
+        return None
+    reqs = opts.get("ssl_cert_reqs", "__absent__")
+    if reqs == "__absent__":
+        return None
+    return not (
+        reqs is None
+        or str(reqs).lower()
+        in ("none", "cert_none", "0", "ssl.cert_none", "verifymode.cert_none")
+    )
+
+
+def _crypto_discover_redis(cfg):
+    """CACHES / CELERY_BROKER_URL / CELERY_RESULT_BACKEND / sentinels."""
+    found = []
+
+    def _add_url(source, url, verify=None):
+        rec = _crypto_endpoint_from_url(source, "redis", url)
+        if rec is None:
+            return
+        if rec["scheme"] in ("sentinel", "sentinels"):
+            rec["category"] = "redis_sentinel"
+        if verify is not None and rec["transport"] == "tls":
+            rec["tls_verify"] = verify
+        found.append(rec)
+
+    caches = getattr(cfg, "CACHES", None)
+    if isinstance(caches, dict):
+        for alias, cache in caches.items():
+            if not isinstance(cache, dict):
+                continue
+            backend = str(cache.get("BACKEND", "") or "")
+            if "redis" not in backend.lower():
+                continue
+            options = cache.get("OPTIONS") or {}
+            pool_kwargs = (
+                options.get("CONNECTION_POOL_KWARGS")
+                if isinstance(options, dict)
+                else None
+            )
+            verify = _crypto_redis_verify(pool_kwargs)
+            # django-redis SentinelClient: OPTIONS["SENTINELS"] = [(host, port)]
+            # and LOCATION's "host" is the master's service name, not a server.
+            sentinels = options.get("SENTINELS") if isinstance(options, dict) else None
+            if not sentinels:
+                for url in _crypto_redis_urls(cache.get("LOCATION")):
+                    _add_url(f"settings.CACHES.{alias}.LOCATION", url, verify)
+            sentinel_kwargs = (
+                options.get("SENTINEL_KWARGS") if isinstance(options, dict) else None
+            )
+            sentinel_tls = bool(
+                isinstance(sentinel_kwargs, dict) and sentinel_kwargs.get("ssl")
+            )
+            for item in sentinels or []:
+                try:
+                    s_host, s_port = item[0], int(item[1])
+                except Exception:
+                    continue
+                transport = "tls" if sentinel_tls else "plaintext"
+                found.append(
+                    _crypto_endpoint(
+                        f"settings.CACHES.{alias}.OPTIONS.SENTINELS",
+                        "redis_sentinel",
+                        "sentinels" if sentinel_tls else "sentinel",
+                        str(s_host),
+                        s_port,
+                        transport,
+                        probe_kind="tls" if sentinel_tls else None,
+                        tls_verify=(
+                            _crypto_redis_verify(sentinel_kwargs)
+                            if sentinel_tls
+                            else None
+                        ),
+                    )
+                )
+
+    broker_ssl = getattr(cfg, "CELERY_BROKER_USE_SSL", None)
+    backend_ssl = getattr(cfg, "CELERY_REDIS_BACKEND_USE_SSL", None)
+    transport_opts = getattr(cfg, "CELERY_BROKER_TRANSPORT_OPTIONS", None) or {}
+    sentinel_kwargs = (
+        transport_opts.get("sentinel_kwargs")
+        if isinstance(transport_opts, dict)
+        else None
+    )
+    for setting_name, ssl_opts in (
+        ("CELERY_BROKER_URL", broker_ssl),
+        ("CELERY_RESULT_BACKEND", backend_ssl),
+    ):
+        for url in _crypto_redis_urls(getattr(cfg, setting_name, None)):
+            if not url.lower().startswith(("redis", "sentinel", "amqp")):
+                continue  # e.g. "django-db" result backend
+            before = len(found)
+            _add_url(f"settings.{setting_name}", url, _crypto_redis_verify(ssl_opts))
+            # sentinel:// + broker_use_ssl/sentinel_kwargs.ssl => TLS.
+            for rec in found[before:]:
+                if rec["scheme"] == "sentinel" and (
+                    ssl_opts
+                    or (
+                        isinstance(sentinel_kwargs, dict) and sentinel_kwargs.get("ssl")
+                    )
+                ):
+                    rec["transport"], rec["probe_kind"] = "tls", "tls"
+                    rec["notes"].append(
+                        "sentinel:// with TLS enabled via Celery SSL options"
+                    )
+                if ssl_opts and rec["scheme"] == "redis":
+                    rec["notes"].append(
+                        f"{setting_name} uses redis:// but SSL options are set; verify which wins."
+                    )
+
+    # Nautobot 1.x cacheops.
+    cacheops = getattr(cfg, "CACHEOPS_REDIS", None)
+    if isinstance(cacheops, str):
+        _add_url("settings.CACHEOPS_REDIS", cacheops)
+    elif isinstance(cacheops, dict) and cacheops.get("host"):
+        tls = bool(cacheops.get("ssl"))
+        try:
+            cacheops_port = int(cacheops.get("port") or 6379)
+        except (TypeError, ValueError):
+            cacheops_port = None
+        found.append(
+            _crypto_endpoint(
+                "settings.CACHEOPS_REDIS",
+                "redis",
+                "rediss" if tls else "redis",
+                str(cacheops.get("host")),
+                cacheops_port,
+                "tls" if tls else "plaintext",
+                probe_kind="tls" if tls else None,
+            )
+        )
+    return found
+
+
+def _crypto_discover_ldap(cfg):
+    """AUTH_LDAP_SERVER_URI (ldap vs ldaps) plus AUTH_LDAP_START_TLS."""
+    found = []
+    uri = getattr(cfg, "AUTH_LDAP_SERVER_URI", None)
+    if callable(uri) or not uri:
+        if callable(uri):
+            found.append(
+                _crypto_endpoint(
+                    "settings.AUTH_LDAP_SERVER_URI",
+                    "ldap",
+                    "ldap",
+                    None,
+                    None,
+                    "unknown",
+                    notes=[
+                        "AUTH_LDAP_SERVER_URI is a callable; cannot resolve statically"
+                    ],
+                )
+            )
+        return found
+    start_tls = bool(getattr(cfg, "AUTH_LDAP_START_TLS", False))
+    # OPT_X_TLS_REQUIRE_CERT (0x6006): NEVER (0) and ALLOW (3) both accept a
+    # bad server certificate.
+    verify = None
+    for opt_name in ("AUTH_LDAP_GLOBAL_OPTIONS", "AUTH_LDAP_CONNECTION_OPTIONS"):
+        opts = getattr(cfg, opt_name, None)
+        if isinstance(opts, dict) and 0x6006 in opts:
+            verify = opts.get(0x6006) not in (0, 3)
+    for piece in re.split(r"[\s,]+", str(uri)):
+        rec = _crypto_endpoint_from_url(
+            "settings.AUTH_LDAP_SERVER_URI", "ldap", piece, tls_verify=verify
+        )
+        if rec is None:
+            continue
+        if rec["scheme"] == "ldap" and start_tls:
+            rec["transport"] = "starttls"
+            rec["notes"].append("AUTH_LDAP_START_TLS = True")
+        found.append(rec)
+    return found
+
+
+def _crypto_discover_saml(cfg, now=None):
+    """SAML IdPs (SSO URL + configured x509cert) and the SP public cert."""
+    found = []
+    idps = getattr(cfg, "SOCIAL_AUTH_SAML_ENABLED_IDPS", None)
+    if isinstance(idps, dict):
+        for idp_name, idp in idps.items():
+            if not isinstance(idp, dict):
+                continue
+            source = f"settings.SOCIAL_AUTH_SAML_ENABLED_IDPS.{idp_name}"
+            rec = _crypto_endpoint_from_url(source, "saml_idp", idp.get("url"))
+            if rec is None:
+                rec = _crypto_endpoint(source, "saml_idp", None, None, None, "unknown")
+            rec["notes"].append(
+                "SAML SSO URL is reached by the user's browser, not by Nautobot "
+                "server-side."
+            )
+            certs = []
+            if idp.get("x509cert"):
+                certs.append(idp.get("x509cert"))
+            multi = idp.get("x509cert_multi")
+            if isinstance(multi, dict):
+                for values in multi.values():
+                    if isinstance(values, (list, tuple)):
+                        certs.extend(v for v in values if isinstance(v, str))
+            facts = [_crypto_cert_facts(c, now=now) for c in certs]
+            if facts:
+                rec["configured_certificate"] = facts[0] if len(facts) == 1 else facts
+            found.append(rec)
+
+    sp_cert = getattr(cfg, "SOCIAL_AUTH_SAML_SP_PUBLIC_CERT", None)
+    if isinstance(sp_cert, str) and sp_cert.strip():
+        rec = _crypto_endpoint(
+            "settings.SOCIAL_AUTH_SAML_SP_PUBLIC_CERT",
+            "saml_sp",
+            None,
+            None,
+            None,
+            "not_applicable",
+        )
+        rec["configured_certificate"] = _crypto_cert_facts(sp_cert, now=now)
+        found.append(rec)
+
+    security = getattr(cfg, "SOCIAL_AUTH_SAML_SECURITY_CONFIG", None)
+    if isinstance(security, dict):
+        algs = {
+            key: str(security.get(key))
+            for key in ("signatureAlgorithm", "digestAlgorithm")
+            if security.get(key)
+        }
+        if algs:
+            rec = _crypto_endpoint(
+                "settings.SOCIAL_AUTH_SAML_SECURITY_CONFIG",
+                "saml_sp",
+                None,
+                None,
+                None,
+                "not_applicable",
+                saml_algorithms=algs,
+            )
+            found.append(rec)
+    return found
+
+
+def _crypto_walk_urls(obj, path, depth=0):
+    """Yield ``(keypath, url, sibling_dict)`` for URL-shaped strings in ``obj``.
+
+    Only values that look like ``scheme://...`` are returned, so tokens,
+    passwords, and other non-URL secrets are never touched.
+    """
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            sub = f"{path}.{key}"
+            if isinstance(value, str) and re.match(
+                r"^[A-Za-z][A-Za-z0-9+.-]*://", value.strip()
+            ):
+                yield sub, value, obj
+            elif isinstance(value, (dict, list, tuple)):
+                for item in _crypto_walk_urls(value, sub, depth + 1):
+                    yield item
+    elif isinstance(obj, (list, tuple)):
+        for idx, value in enumerate(obj):
+            sub = f"{path}[{idx}]"
+            if isinstance(value, str) and re.match(
+                r"^[A-Za-z][A-Za-z0-9+.-]*://", value.strip()
+            ):
+                yield sub, value, {}
+            elif isinstance(value, (dict, list, tuple)):
+                for item in _crypto_walk_urls(value, sub, depth + 1):
+                    yield item
+
+
+def _crypto_dict_verify_flag(sibling):
+    """Return False if a config dict next to a URL disables TLS verification."""
+    if not isinstance(sibling, dict):
+        return None
+    for key, value in sibling.items():
+        if "verify" in str(key).lower() and value is False:
+            return False
+    return None
+
+
+def _crypto_discover_plugins(cfg, environ=None):
+    """URL-shaped values anywhere in PLUGINS_CONFIG (Vault, SSoT targets, ...)."""
+    found = []
+    plugins_config = getattr(cfg, "PLUGINS_CONFIG", None)
+    if isinstance(plugins_config, dict):
+        for app_name, app_cfg in plugins_config.items():
+            category = (
+                "secrets_provider"
+                if app_name == "nautobot_secrets_providers"
+                else "app_integration"
+            )
+            for keypath, url, sibling in _crypto_walk_urls(
+                app_cfg, f"settings.PLUGINS_CONFIG.{app_name}"
+            ):
+                rec = _crypto_endpoint_from_url(
+                    keypath, category, url, tls_verify=_crypto_dict_verify_flag(sibling)
+                )
+                if rec is not None:
+                    found.append(rec)
+    # hvac (Vault client) falls back to VAULT_ADDR when no url is configured.
+    environ = environ if environ is not None else {}
+    vault_addr = environ.get("VAULT_ADDR")
+    if vault_addr:
+        rec = _crypto_endpoint_from_url(
+            "env.VAULT_ADDR", "secrets_provider", vault_addr
+        )
+        if rec is not None:
+            found.append(rec)
+    return found
+
+
+def _crypto_discover_email_and_logging(cfg):
+    """EMAIL_HOST (SMTP / StartTLS / SMTPS) and remote LOGGING handlers."""
+    found = []
+    email_host = getattr(cfg, "EMAIL_HOST", None)
+    if isinstance(email_host, str) and email_host:
+        try:
+            port = int(getattr(cfg, "EMAIL_PORT", 25) or 25)
+        except (TypeError, ValueError):
+            port = 25
+        if getattr(cfg, "EMAIL_USE_SSL", False):
+            transport, scheme, kind = "tls", "smtps", "tls"
+        elif getattr(cfg, "EMAIL_USE_TLS", False):
+            transport, scheme, kind = "starttls", "smtp", "starttls:smtp"
+        else:
+            transport, scheme, kind = "plaintext", "smtp", "starttls:smtp"
+        found.append(
+            _crypto_endpoint(
+                "settings.EMAIL_HOST",
+                "smtp",
+                scheme,
+                email_host,
+                port,
+                transport,
+                probe_kind=kind,
+            )
+        )
+
+    logging_cfg = getattr(cfg, "LOGGING", None)
+    handlers = logging_cfg.get("handlers") if isinstance(logging_cfg, dict) else None
+    if isinstance(handlers, dict):
+        for name, handler in handlers.items():
+            if not isinstance(handler, dict):
+                continue
+            cls = str(handler.get("class", "") or "")
+            source = f"settings.LOGGING.handlers.{name}"
+            if "SysLogHandler" in cls:
+                address = handler.get("address")
+                if isinstance(address, (list, tuple)) and len(address) == 2:
+                    try:
+                        syslog_port = int(address[1])
+                    except (TypeError, ValueError):
+                        syslog_port = None
+                    found.append(
+                        _crypto_endpoint(
+                            source,
+                            "syslog",
+                            "syslog",
+                            str(address[0]),
+                            syslog_port,
+                            "plaintext",
+                            notes=["logging.handlers.SysLogHandler has no TLS"],
+                        )
+                    )
+                else:
+                    found.append(
+                        _crypto_endpoint(
+                            source,
+                            "syslog",
+                            "unix",
+                            str(address or "/dev/log"),
+                            None,
+                            "local_socket",
+                            notes=[
+                                (
+                                    "Local syslog socket; any rsyslog forwarding (e.g. "
+                                    "to Splunk) is configured on the host, not visible "
+                                    "here."
+                                )
+                            ],
+                        )
+                    )
+            for keypath, url, sibling in _crypto_walk_urls(handler, source):
+                rec = _crypto_endpoint_from_url(
+                    keypath,
+                    "logging",
+                    url,
+                    tls_verify=_crypto_dict_verify_flag(sibling),
+                )
+                if rec is not None:
+                    found.append(rec)
+    return found
+
+
+def _crypto_discover_models(get_model):
+    """GitRepository / ExternalIntegration / Webhook remote URLs.
+
+    ``get_model`` is ``_safe_get_model`` in production; injected for tests.
+    """
+    found = []
+
+    def _iter(app_label, model_name):
+        model = get_model(app_label, model_name)
+        if model is None:
+            return []
+        try:
+            return list(model.objects.all())
+        except Exception:
+            return []
+
+    for repo in _iter("extras", "GitRepository"):
+        rec = _crypto_endpoint_from_url(
+            f"GitRepository:{getattr(repo, 'name', '?')}",
+            "git",
+            getattr(repo, "remote_url", None),
+        )
+        if rec is not None:
+            found.append(rec)
+
+    # ExternalIntegration was added in Nautobot 2.1.
+    for integ in _iter("extras", "ExternalIntegration"):
+        verify = getattr(integ, "verify_ssl", None)
+        rec = _crypto_endpoint_from_url(
+            f"ExternalIntegration:{getattr(integ, 'name', '?')}",
+            "external_integration",
+            getattr(integ, "remote_url", None),
+            tls_verify=None if verify is None else bool(verify),
+        )
+        if rec is not None:
+            found.append(rec)
+
+    for hook in _iter("extras", "Webhook"):
+        verify = getattr(hook, "ssl_verification", None)
+        rec = _crypto_endpoint_from_url(
+            f"Webhook:{getattr(hook, 'name', '?')}",
+            "webhook",
+            getattr(hook, "payload_url", None),
+            tls_verify=None if verify is None else bool(verify),
+            enabled=getattr(hook, "enabled", None),
+        )
+        if rec is not None:
+            found.append(rec)
+    return found
+
+
+def _crypto_merge_endpoints(records):
+    """Collapse records describing the same (host, port, transport, probe_kind).
+
+    The same Redis may back CACHES and CELERY_BROKER_URL; 40 webhooks may
+    point at one receiver. Sources and raw URLs are merged; the weakest
+    ``tls_verify`` (False beats True beats None) is kept so a single
+    unverified consumer is never hidden behind a verified one.
+    """
+    merged = {}
+    order = []
+    for rec in records:
+        if rec.get("host") is None or rec.get("port") is None:
+            key = ("__unique__", id(rec))
+        else:
+            key = (
+                rec["host"].lower(),
+                rec["port"],
+                rec["transport"],
+                rec["probe_kind"],
+                rec["category"],
+            )
+        if key not in merged:
+            merged[key] = rec
+            order.append(key)
+            continue
+        existing = merged[key]
+        for src in rec["sources"]:
+            if src not in existing["sources"]:
+                existing["sources"].append(src)
+        for raw in rec.get("_raw_urls", []):
+            if raw not in existing["_raw_urls"]:
+                existing["_raw_urls"].append(raw)
+        # Weakest wins: False beats True beats None.
+        if rec.get("tls_verify") is False or (
+            existing.get("tls_verify") is None and rec.get("tls_verify") is not None
+        ):
+            existing["tls_verify"] = rec["tls_verify"]
+        for note in rec.get("notes", []):
+            if note not in existing["notes"]:
+                existing["notes"].append(note)
+    return [merged[k] for k in order]
+
+
+def _crypto_finalize_urls(records, include_full_urls=False):
+    """Render each record's raw URLs through ``_redact_url`` and drop them.
+
+    ``url`` is the first rendered URL; further distinct renderings (only
+    possible in full mode, e.g. two webhook paths on one receiver) go to
+    ``other_urls``.
+    """
+    for rec in records:
+        rendered = []
+        for raw in rec.pop("_raw_urls", []) or []:
+            shown = _redact_url(raw, include_full_urls)
+            if shown and shown not in rendered:
+                rendered.append(shown)
+        rec["url"] = rendered[0] if rendered else None
+        if len(rendered) > 1:
+            rec["other_urls"] = rendered[1:]
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Certificate parsing (uses ``cryptography``, a Nautobot dependency).
+# ---------------------------------------------------------------------------
+
+
+def _crypto_cert_facts(cert_text, now=None):
+    """Return key type/size, signature, validity facts for a certificate.
+
+    Accepts PEM or bare base64 DER (the SAML ``x509cert`` form, which may be
+    wrapped across lines). Never raises — returns ``{"error": ...}`` instead.
+    """
+    import base64
+    import datetime
+
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import (
+            dsa,
+            ec,
+            ed448,
+            ed25519,
+            rsa,
+        )
+    except (
+        Exception
+    ) as exc:  # pragma: no cover - cryptography always present in Nautobot
+        return {"error": f"cryptography unavailable: {exc}"}
+
+    if not cert_text or not isinstance(cert_text, str):
+        return {"error": "empty certificate"}
+    try:
+        if "-----BEGIN" in cert_text:
+            cert = x509.load_pem_x509_certificate(cert_text.strip().encode())
+        else:
+            der = base64.b64decode(re.sub(r"\s+", "", cert_text))
+            cert = x509.load_der_x509_certificate(der)
+    except Exception as exc:
+        return {"error": f"unparseable certificate: {exc.__class__.__name__}"}
+
+    facts = {}
+    try:
+        key = cert.public_key()
+        if isinstance(key, rsa.RSAPublicKey):
+            facts["key_type"], facts["key_size"] = "RSA", key.key_size
+        elif isinstance(key, ec.EllipticCurvePublicKey):
+            facts["key_type"], facts["key_size"] = "EC", key.key_size
+            facts["curve"] = key.curve.name
+        elif isinstance(key, ed25519.Ed25519PublicKey):
+            facts["key_type"], facts["key_size"] = "Ed25519", 256
+        elif isinstance(key, ed448.Ed448PublicKey):
+            facts["key_type"], facts["key_size"] = "Ed448", 456
+        elif isinstance(key, dsa.DSAPublicKey):
+            facts["key_type"], facts["key_size"] = "DSA", key.key_size
+        else:
+            # Future ML-DSA / SLH-DSA keys land here.
+            facts["key_type"], facts["key_size"] = type(key).__name__, None
+    except Exception as exc:
+        facts["key_type"], facts["key_size"] = (
+            f"unsupported ({exc.__class__.__name__})",
+            None,
+        )
+    facts["quantum_vulnerable_key"] = facts.get("key_type") in (
+        "RSA",
+        "EC",
+        "Ed25519",
+        "Ed448",
+        "DSA",
+    )
+
+    oid = cert.signature_algorithm_oid
+    facts["signature_algorithm"] = getattr(oid, "_name", None) or oid.dotted_string
+    try:
+        hash_alg = cert.signature_hash_algorithm
+        facts["signature_hash"] = hash_alg.name if hash_alg is not None else None
+    except Exception:
+        facts["signature_hash"] = None
+
+    not_after = getattr(cert, "not_valid_after_utc", None)
+    if not_after is None:
+        not_after = cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    facts["not_after"] = not_after.isoformat()
+    facts["days_remaining"] = (not_after - now).days
+
+    def _cn(name):
+        try:
+            attrs = name.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+            return attrs[0].value if attrs else name.rfc4514_string()
+        except Exception:
+            return None
+
+    facts["subject_cn"] = _cn(cert.subject)
+    facts["issuer_cn"] = _cn(cert.issuer)
+    facts["self_signed"] = cert.subject == cert.issuer
+    return facts
+
+
+# ---------------------------------------------------------------------------
+# Local posture of THIS worker (local commands only; no network).
+# ---------------------------------------------------------------------------
+
+
+def _crypto_run(cmd, runner=None, timeout=_CRYPTO_LOCAL_TIMEOUT):
+    """Run ``cmd`` and return ``(returncode, combined_text, error)``.
+
+    ``error`` is ``"missing"``, ``"timeout"`` or an exception string when the
+    command could not be run; otherwise ``None``. ``runner`` defaults to
+    ``subprocess.run`` and is injectable for tests. Never uses a shell.
+    """
+    import os
+    import subprocess
+
+    runner = runner or subprocess.run
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"  # stable, parseable output
+    try:
+        proc = runner(
+            cmd,
+            input=b"",  # EOF on stdin: nothing can block waiting for input
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except FileNotFoundError:
+        return None, "", "missing"
+    except subprocess.TimeoutExpired:
+        return None, "", "timeout"
+    except Exception as exc:
+        return None, "", str(exc)
+
+    def _text(value):
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return str(value)
+
+    return proc.returncode, _text(proc.stdout) + "\n" + _text(proc.stderr), None
+
+
+def _crypto_parse_version(text):
+    """Return the first ``X.Y[.Z]`` in ``text`` as a list of ints, or None."""
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not match:
+        return None
+    return [int(p) for p in match.groups() if p is not None]
+
+
+def _crypto_read_file(path):
+    """Return stripped file contents, or None."""
+    try:
+        return pathlib.Path(path).read_text(errors="replace").strip()
+    except Exception:
+        return None
+
+
+def _crypto_local_posture(runner=None, read_file=None):
+    """Collect OpenSSL/Python/OpenSSH/crypto-policy/FIPS facts for this worker."""
+    import ssl
+
+    read_file = read_file or _crypto_read_file
+    posture = {
+        "scope_note": "Reflects ONLY the Nautobot worker that executed this Job.",
+        "python_version": platform.python_version(),
+        "python_ssl_openssl_version": getattr(ssl, "OPENSSL_VERSION", None),
+        "python_ssl_openssl_version_info": list(
+            getattr(ssl, "OPENSSL_VERSION_INFO", ())[:3]
+        )
+        or None,
+        "python_ssl_has_tls13": bool(getattr(ssl, "HAS_TLSv1_3", False)),
+        "python_ssl_socket_group_api": hasattr(ssl.SSLSocket, "group"),
+        "openssl_cli_version": None,
+        "openssl_cli_supports_mlkem": None,
+        "crypto_policy": None,
+        "fips_enabled": None,
+        "os_release": None,
+        "ssh_client_version": None,
+        "ssh_client_pq_kex": None,
+    }
+
+    rc, out, err = _crypto_run(["openssl", "version"], runner=runner, timeout=5)
+    if err is None and rc == 0:
+        posture["openssl_cli_version"] = (
+            out.strip().splitlines()[0] if out.strip() else None
+        )
+        rc2, kems, err2 = _crypto_run(
+            ["openssl", "list", "-kem-algorithms"], runner=runner, timeout=5
+        )
+        if err2 is None and rc2 == 0 and "MLKEM" in kems.upper():
+            posture["openssl_cli_supports_mlkem"] = True
+        else:
+            cli_ver = _crypto_parse_version(posture["openssl_cli_version"] or "")
+            posture["openssl_cli_supports_mlkem"] = bool(
+                cli_ver and cli_ver[:2] >= [3, 5]
+            )
+    else:
+        posture["openssl_cli_version"] = f"unavailable ({err or rc})"
+        posture["openssl_cli_supports_mlkem"] = False
+
+    rc, out, err = _crypto_run(
+        ["update-crypto-policies", "--show"], runner=runner, timeout=5
+    )
+    if err is None and rc == 0 and out.strip():
+        posture["crypto_policy"] = out.strip().splitlines()[0]
+
+    fips = read_file("/proc/sys/crypto/fips_enabled")
+    if fips is not None:
+        posture["fips_enabled"] = fips == "1"
+
+    os_release = read_file("/etc/os-release")
+    if os_release:
+        info = {}
+        for line in os_release.splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                if key in ("ID", "ID_LIKE", "VERSION_ID", "PRETTY_NAME"):
+                    info[key.lower()] = value.strip().strip('"')
+        posture["os_release"] = info or None
+
+    rc, out, err = _crypto_run(["ssh", "-V"], runner=runner, timeout=5)
+    if err is None and out.strip():
+        posture["ssh_client_version"] = out.strip().splitlines()[0]
+        rc, out, err = _crypto_run(["ssh", "-Q", "kex"], runner=runner, timeout=5)
+        if err is None and rc == 0:
+            pq = [
+                k
+                for k in out.split()
+                if any(m in k.lower() for m in _CRYPTO_PQ_SSH_KEX_MARKERS)
+            ]
+            posture["ssh_client_pq_kex"] = pq
+    return posture
+
+
+# ---------------------------------------------------------------------------
+# Flag evaluation.
+# ---------------------------------------------------------------------------
+
+
+def _crypto_certs_of(rec):
+    """Yield ``(label, facts)`` for every certificate known for ``rec``."""
+    configured = rec.get("configured_certificate")
+    if isinstance(configured, dict):
+        configured = [configured]
+    for facts in configured or []:
+        if isinstance(facts, dict) and "error" not in facts:
+            yield "configured certificate", facts
+
+
+def _rule_plaintext_transport(rec, params, local):
+    if rec.get("transport") != "plaintext":
+        return None
+    if params.get("ignore_loopback") and _crypto_is_loopback(rec.get("host")):
+        return None
+    return (
+        f"{rec.get('scheme')} to {rec.get('host')}:{rec.get('port')} is not encrypted"
+    )
+
+
+def _rule_tls_opportunistic(rec, params, local):
+    if params.get("ignore_loopback") and _crypto_is_loopback(rec.get("host")):
+        return None
+    if rec.get("transport") == "tls_opportunistic":
+        return "TLS is preferred but not required; can be downgraded to plaintext"
+    return None
+
+
+def _rule_tls_verification_disabled(rec, params, local):
+    if params.get("ignore_loopback") and _crypto_is_loopback(rec.get("host")):
+        return None
+    if rec.get("tls_verify") is False and rec.get("transport") in ("tls", "starttls"):
+        return "client does not verify the server certificate"
+    return None
+
+
+def _rule_cert_rsa_key_too_small(rec, params, local):
+    minimum = params.get("min_rsa_bits", 2048)
+    for label, facts in _crypto_certs_of(rec):
+        if facts.get("key_type") == "RSA" and (facts.get("key_size") or 0) < minimum:
+            return f"{label} RSA-{facts.get('key_size')} < {minimum}"
+    return None
+
+
+def _rule_cert_sha1_signature(rec, params, local):
+    for label, facts in _crypto_certs_of(rec):
+        if (facts.get("signature_hash") or "").lower() in ("sha1", "md5"):
+            return f"{label} signed with {facts.get('signature_hash')}"
+    return None
+
+
+def _rule_cert_expired(rec, params, local):
+    for label, facts in _crypto_certs_of(rec):
+        if facts.get("days_remaining") is not None and facts["days_remaining"] < 0:
+            return f"{label} expired {facts.get('not_after')}"
+    return None
+
+
+def _rule_cert_expiring_soon(rec, params, local):
+    window = params.get("days", 30)
+    for label, facts in _crypto_certs_of(rec):
+        days = facts.get("days_remaining")
+        if days is not None and 0 <= days < window:
+            return f"{label} expires in {days} days"
+    return None
+
+
+def _rule_classical_public_key(rec, params, local):
+    items = [
+        f"{label}: {facts.get('key_type')}-{facts.get('key_size')}"
+        for label, facts in _crypto_certs_of(rec)
+        if facts.get("quantum_vulnerable_key")
+    ]
+    return "; ".join(items) if items else None
+
+
+def _rule_saml_sha1_algorithm(rec, params, local):
+    algs = rec.get("saml_algorithms") or {}
+    weak = [f"{k}={v}" for k, v in algs.items() if "sha1" in v.lower()]
+    return ", ".join(weak) if weak else None
+
+
+def _rule_local_openssl_lacks_pq(rec, params, local):
+    info = local.get("python_ssl_openssl_version_info") or []
+    minimum = list(params.get("min_version", [3, 5]))
+    if info and list(info[:2]) < minimum:
+        return f"Python ssl links {local.get('python_ssl_openssl_version')}"
+    return None
+
+
+def _rule_local_policy_lacks_pq_subpolicy(rec, params, local):
+    os_info = local.get("os_release") or {}
+    ids = f"{os_info.get('id', '')} {os_info.get('id_like', '')}".lower()
+    if not set(ids.split()) & {"rhel", "centos", "fedora", "rocky", "almalinux", "ol"}:
+        return None
+    version = _crypto_parse_version(os_info.get("version_id", ""))
+    if not version:
+        return None
+    version = (version + [0])[:2]
+    if not (
+        list(params.get("applies_from", [9, 7]))
+        <= version
+        < list(params.get("applies_before", [10, 1]))
+    ):
+        return None
+    policy = local.get("crypto_policy")
+    if not policy:
+        return None
+    subpolicies = {p.upper() for p in policy.split(":")[1:]}
+    accepted = list(params.get("pq_subpolicies", ["PQ"])) + list(
+        params.get("tolerated_aliases", [])
+    )
+    if subpolicies & {sp.upper() for sp in accepted}:
+        return None
+    return (
+        f"crypto policy '{policy}' on {os_info.get('pretty_name') or ids.strip()} "
+        f"has no PQ subpolicy (e.g. update-crypto-policies --set {policy.split(':')[0]}:PQ)"
+    )
+
+
+def _rule_local_cannot_observe_live_groups(rec, params, local):
+    if not local.get("python_ssl_socket_group_api"):
+        return f"Python {local.get('python_version')} lacks ssl.SSLSocket.group()"
+    return None
+
+
+_CRYPTO_RULE_PREDICATES = {
+    "plaintext_transport": _rule_plaintext_transport,
+    "tls_opportunistic": _rule_tls_opportunistic,
+    "tls_verification_disabled": _rule_tls_verification_disabled,
+    "cert_rsa_key_too_small": _rule_cert_rsa_key_too_small,
+    "cert_sha1_signature": _rule_cert_sha1_signature,
+    "cert_expired": _rule_cert_expired,
+    "cert_expiring_soon": _rule_cert_expiring_soon,
+    "classical_public_key": _rule_classical_public_key,
+    "saml_sha1_algorithm": _rule_saml_sha1_algorithm,
+    "local_openssl_lacks_pq": _rule_local_openssl_lacks_pq,
+    "local_policy_lacks_pq_subpolicy": _rule_local_policy_lacks_pq_subpolicy,
+    "local_cannot_observe_live_groups": _rule_local_cannot_observe_live_groups,
+}
+
+
+def _crypto_evaluate(subject, scope, local, rules=None):
+    """Apply every enabled rule of ``scope`` to ``subject``; return flags."""
+    rules = rules if rules is not None else CRYPTO_FLAG_RULES
+    flags = []
+    for rule_id, rule in rules.items():
+        if not rule.get("enabled", True) or rule.get("scope") != scope:
+            continue
+        predicate = _CRYPTO_RULE_PREDICATES.get(rule_id)
+        if predicate is None:
+            continue
+        try:
+            message = predicate(subject, rule.get("params") or {}, local)
+        except Exception as exc:
+            message = None
+            flags.append(
+                {"rule": rule_id, "severity": "info", "message": f"rule error: {exc}"}
+            )
+        if message:
+            flags.append(
+                {
+                    "rule": rule_id,
+                    "severity": rule.get("severity", "info"),
+                    "message": message,
+                }
+            )
+    return flags
+
+
+def _crypto_summarize(endpoints, local_flags):
+    """Count flags by severity and endpoints by mode."""
+    counts = {sev: 0 for sev in CRYPTO_SEVERITIES}
+    for flag in local_flags:
+        counts[flag["severity"]] = counts.get(flag["severity"], 0) + 1
+    for rec in endpoints:
+        for flag in rec["flags"]:
+            counts[flag["severity"]] = counts.get(flag["severity"], 0) + 1
+    modes = {}
+    for rec in endpoints:
+        modes[rec["mode"]] = modes.get(rec["mode"], 0) + 1
+    return {
+        "endpoint_count": len(endpoints),
+        "endpoints_by_mode": modes,
+        "flags_by_severity": counts,
+    }
+
+
+def _crypto_build_posture(
+    cfg,
+    get_model,
+    include_full_urls=False,
+    runner=None,
+    environ=None,
+    now=None,
+    read_file=None,
+    log=None,
+):
+    """Assemble the full ``crypto_posture`` report section.
+
+    Pure orchestration over the helpers above; every external dependency is
+    injectable. ``log(level, msg, *args)`` is the Job's ``_emit_log``.
+    """
+    log = log or (lambda *a, **k: None)
+    records = []
+    for label, discover in (
+        ("databases", lambda: _crypto_discover_databases(cfg)),
+        ("redis", lambda: _crypto_discover_redis(cfg)),
+        ("ldap", lambda: _crypto_discover_ldap(cfg)),
+        ("saml", lambda: _crypto_discover_saml(cfg, now=now)),
+        ("plugins_config", lambda: _crypto_discover_plugins(cfg, environ=environ)),
+        ("email_logging", lambda: _crypto_discover_email_and_logging(cfg)),
+        ("models", lambda: _crypto_discover_models(get_model)),
+    ):
+        try:
+            records.extend(discover())
+        except Exception as exc:
+            log("warning", "Crypto posture discovery '%s' failed: %s", label, exc)
+    endpoints = _crypto_merge_endpoints(records)
+
+    local = _crypto_local_posture(runner=runner, read_file=read_file)
+
+    for rec in endpoints:
+        rec["flags"] = _crypto_evaluate(rec, "endpoint", local)
+    local_flags = _crypto_evaluate(local, "local", local)
+    _crypto_finalize_urls(endpoints, include_full_urls)
+
+    return {
+        "schema_version": 1,
+        "url_detail": URL_DETAIL_FULL if include_full_urls else URL_DETAIL_HOST_ONLY,
+        "summary": _crypto_summarize(endpoints, local_flags),
+        "local_posture": local,
+        "local_flags": local_flags,
+        "endpoints": endpoints,
+        "rules": {
+            rule_id: {k: v for k, v in rule.items() if k != "description"}
+            for rule_id, rule in CRYPTO_FLAG_RULES.items()
+        },
+        "limitations": CRYPTO_LIMITATIONS,
+    }
+
+
+# ============================================================================
 #                              THE JOB CLASS
 # ============================================================================
 # The class is a thin orchestrator: ``run()`` calls one method per check
@@ -1103,6 +2553,7 @@ for _dep in REMOVED_DEPENDENCIES:
 #     H  _get_dynamic_groups / _get_saved_views / _get_permission_constraints
 #        / _get_graphql_queries
 #     I  _get_retention_metrics
+#     T  _get_crypto_posture (module-level ``_crypto_*`` helpers)
 # ============================================================================
 
 
@@ -1265,6 +2716,8 @@ class UpgradeReadinessAssessment(Job):
             "migration_audit": self._get_migration_audit(),
             # Section J — run Nautobot's own pre-migration validators
             "pre_migrate_report": self._get_pre_migrate_report(),
+            # Section T — TLS/SSH crypto posture (PQC readiness inventory)
+            "crypto_posture": self._get_crypto_posture(),
         }
 
         self._emit_log("info", "Assessment data collection complete.")
@@ -3785,6 +5238,60 @@ class UpgradeReadinessAssessment(Job):
                 "to write to its own file."
             ),
         }
+
+    # ==================================================================
+    # SECTION T — CRYPTO POSTURE (TLS / SSH, PQC READINESS)
+    # ==================================================================
+    # Thin wrapper around ``_crypto_build_posture`` (module level, pure and
+    # unit-testable). Reads configuration and runs local version/policy
+    # commands only; it opens no network connections.
+    # ==================================================================
+
+    def _get_crypto_posture(self):
+        """Inventory TLS/SSH endpoints and flag weak / non-PQ configurations."""
+        import os as _os
+
+        try:
+            report = _crypto_build_posture(
+                settings,
+                _safe_get_model,
+                include_full_urls=getattr(self, "_include_full_urls", False),
+                environ=_os.environ,
+                log=self._emit_log,
+            )
+        except Exception as exc:
+            self._emit_log("warning", "Crypto posture section failed: %s", exc)
+            return {"error": str(exc)}
+
+        summary = report.get("summary", {})
+        self._emit_log(
+            "info",
+            "Crypto posture: %s endpoint(s), flags by severity %s.",
+            summary.get("endpoint_count"),
+            summary.get("flags_by_severity"),
+        )
+        for flag in report.get("local_flags", []):
+            if flag["severity"] in ("critical", "high", "medium"):
+                self._emit_log(
+                    "warning",
+                    "[%s] local worker: %s — %s",
+                    flag["severity"],
+                    flag["rule"],
+                    flag["message"],
+                )
+        for rec in report.get("endpoints", []):
+            for flag in rec.get("flags", []):
+                if flag["severity"] in ("critical", "high"):
+                    self._emit_log(
+                        "warning",
+                        "[%s] %s (%s): %s — %s",
+                        flag["severity"],
+                        rec.get("url") or rec.get("category"),
+                        ", ".join(rec.get("sources", [])),
+                        flag["rule"],
+                        flag["message"],
+                    )
+        return report
 
 
 jobs = [UpgradeReadinessAssessment]
