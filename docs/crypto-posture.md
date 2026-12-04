@@ -23,12 +23,11 @@ these settings are being touched anyway.
 
 ## Design at a glance
 
-| Layer | Network? | What it does |
-|-------|----------|--------------|
-| 1. Discovery | no | Reads settings and models and builds one record per endpoint (scheme, host, port, transport, verify flag, sources, configured certificates) |
-| 2. Local posture | no | Records OpenSSL (Python-linked *and* CLI), Python, OpenSSH, `update-crypto-policies --show`, FIPS mode and OS release for **this worker only** |
-
-> Opt-in active handshake probes are added on top of this in a separate change.
+| Layer | Default | Network? | What it does |
+|-------|---------|----------|--------------|
+| 1. Discovery | **on** | no | Reads settings and models and builds one record per endpoint (scheme, host, port, transport, verify flag, sources, configured certificates) |
+| 2. Local posture | **on** | no | Records OpenSSL (Python-linked *and* CLI), Python, OpenSSH, `update-crypto-policies --show`, FIPS mode and OS release for **this worker only** |
+| 3. Active probes | **off** | yes | Short `openssl s_client` / `ssh-keyscan` handshakes against endpoints that were discovered **and** are on the operator's allowlist |
 
 The code follows the existing file's conventions:
 
@@ -46,6 +45,24 @@ The code follows the existing file's conventions:
   `include_full_urls` input, like every other section. Raw URLs only exist in
   memory, in a private field that is removed before the record leaves the
   module.
+
+## Job inputs
+
+| Input | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `include_full_urls` | BooleanVar | `False` | Shared with the rest of the report. Off: endpoint URLs are `scheme://host[:port]`. On: full URL. Userinfo is stripped in both modes |
+| `crypto_probe_enabled` | BooleanVar | `False` | Run active TLS/SSH handshakes. Leave off unless change control approved outbound probes from the worker |
+| `crypto_probe_hosts` | TextVar | `""` | Hostnames to probe (comma/space/newline separated), or `all` for every discovered endpoint. If this is empty while probes are enabled, nothing is probed and a warning is logged |
+
+A host that was not discovered from configuration is **never** probed, even if
+it is on the allowlist. Allowlist entries must be bare hostnames or IP
+addresses; entries that match no discovered host are logged as a warning.
+
+`all` probes every discovered endpoint, and discovery includes Webhook,
+GitRepository and ExternalIntegration URLs. Anyone who can edit those objects
+can therefore choose a host:port that a later `all` run will connect to, and
+see whether it answered. Prefer an explicit list of hostnames where that
+matters.
 
 ## What is discovered (configuration only)
 
@@ -78,6 +95,54 @@ so a Redis used by both `CACHES` and the Celery broker shows up once with two
 missing tool is recorded as unavailable. None of these commands touch the
 network.
 
+## Active probes (opt-in)
+
+For each eligible TLS endpoint, the system `openssl s_client` runs up to six
+short handshakes. Nothing authenticates and no credentials or queries are sent.
+StartTLS endpoints see only the protocol's TLS upgrade request (SMTP `EHLO` /
+`STARTTLS`, the PostgreSQL `SSLRequest` and so on):
+
+| # | Command shape | Records |
+|---|---------------|---------|
+| 1 | `-brief [-servername] [-starttls mysql\|postgres\|ldap\|smtp]` | negotiated protocol, cipher, group (`Negotiated TLS1.3 group:` on OpenSSL 3.5+, otherwise `Server Temp Key`), peer signature type, verification result |
+| 2 | same, without `-brief` | leaf certificate PEM, parsed with `cryptography` |
+| 3 | `-tls1_3 -groups X25519MLKEM768` | hybrid PQ accepted when offered alone. Skipped with `client_cannot_test_pq` if the CLI is older than OpenSSL 3.5 |
+| 4–5 | `-tls1` / `-tls1_1` with `@SECLEVEL=0` | legacy protocol accepted? |
+| 6 | `-tls1_2 -cipher kRSA:@SECLEVEL=0` | static-RSA key exchange accepted? |
+
+Results are `accepted`, `rejected`, `untested_client` (the client could not
+offer it, e.g. because of FIPS or policy) or `unreachable`. Tests 4–6 lower the
+**client's** security level so that a refusal reflects the server. Each
+handshake has a 10 s timeout (`CRYPTO_PROBE_TIMEOUT`). After a timeout the
+endpoint's remaining handshakes are recorded as `not_run` instead of attempted.
+
+For SSH Git remotes, `ssh-keyscan -T 5 -p <port> -- <host>` collects host key types
+and sizes (RSA sizes are decoded from the key blob) and the version banner.
+Server PQ KEX support is a **heuristic**, inferred from the banner and labelled
+as such in `server_pq_kex_basis`:
+
+- **OpenSSH ≥ 10.0:** `mlkem768x25519-sha256` is the upstream default.
+- **OpenSSH 9.9:** `mlkem768x25519-sha256` is available but not the default.
+  RHEL 9.8 ships 9.9 with it enabled through crypto-policies.
+- **OpenSSH 9.0–9.8:** `sntrup761x25519-sha512` is the upstream default.
+- **Earlier versions:** unlikely.
+
+Testing it for real would need an authentication attempt, which this Job will
+not make.
+
+Safety measures:
+
+- Hosts are checked against a strict DNS/IP regex before they go into an argv
+  list. A `remote_url` such as `ssh://-oProxyCommand=…` is refused and marked
+  `probe_skipped`. URLs and credentials never appear in argv; only host and
+  port do.
+- At most `CRYPTO_MAX_PROBED_ENDPOINTS` (50) endpoints are probed per run, and
+  all probes share a `CRYPTO_PROBE_BUDGET` (180 s) wall-clock budget so the Job
+  stays inside Celery's task time limit. Endpoints not started within the
+  budget are `probe_skipped`, and `probes.budget_exhausted` is set.
+- Each probe logs one info line (`Crypto probe: starttls:mysql host:3306`), so a
+  SOC can match the traffic to the Job run.
+
 ## Flag rules
 
 Rules live in the `CRYPTO_FLAG_RULES` dict near the top of the section. Each
@@ -90,11 +155,17 @@ by editing this one dict in the Job file rather than the predicate logic. Each r
 | `plaintext_transport` | high | `redis://`, `ldap://` without StartTLS, DB without TLS options, `http://`, plain SMTP or remote syslog. Loopback is ignored by default (`ignore_loopback`) |
 | `tls_opportunistic` | medium | `sslmode=prefer`/`allow`/unset, `ssl_mode=PREFERRED`. Loopback is ignored by default |
 | `tls_verification_disabled` | medium | `ssl_verification`/`verify_ssl`/`verify*` False, `sslmode=require`, `ssl_mode=REQUIRED`, `ssl_cert_reqs=none`, LDAP `TLS_REQUIRE_CERT` never/allow. Loopback is ignored by default |
-| `cert_rsa_key_too_small` | **critical** | configured cert (e.g. SAML IdP) with RSA < `min_rsa_bits` (2048) |
+| `legacy_tls_accepted` | high | probe: TLS 1.0 or 1.1 accepted |
+| `rsa_key_exchange_accepted` | high | probe: TLS 1.2 kRSA accepted (no forward secrecy) |
+| `cert_rsa_key_too_small` | **critical** | probed **or configured** (e.g. SAML IdP) cert with RSA < `min_rsa_bits` (2048) |
 | `cert_sha1_signature` | high | cert signed with SHA-1 or MD5 |
 | `cert_expired` / `cert_expiring_soon` | critical / medium | `days_remaining` < 0 / < `days` (30) |
-| `classical_public_key` | info | **RSA/ECC inventory line**: cert uses RSA, ECDSA, EdDSA or DSA |
+| `classical_public_key` | info | **RSA/ECC inventory line**: cert or SSH host key uses RSA, ECDSA, EdDSA or DSA |
 | `saml_sha1_algorithm` | high | SAML security config requests SHA-1 |
+| `endpoint_no_hybrid_pq` | medium | probe: endpoint refused `pq_group` (default `X25519MLKEM768`; set `SecP384r1MLKEM1024` for CNSA 2.0 / ML-KEM-1024) |
+| `pq_downgrade_by_policy` | medium | probe: endpoint accepts hybrid PQ, but the default handshake negotiated a classical group. The cause is either the server's group preference or this worker's OpenSSL config and crypto policy |
+| `pq_untestable_client` | info | local `openssl` CLI is older than 3.5 |
+| `ssh_host_key_weak` | high | probe: `ssh-dss`, or `ssh-rsa` < `min_rsa_bits` |
 | `local_openssl_lacks_pq` | medium | Python's linked OpenSSL < `min_version` (3.5), so Nautobot's own clients can't negotiate ML-KEM |
 | `local_policy_lacks_pq_subpolicy` | medium | RHEL-family host with 9.7 ≤ version < 10.1 and no `PQ` subpolicy. RHEL 9.7 added the opt-in subpolicy (`update-crypto-policies --set DEFAULT:PQ`, also `FIPS:PQ` etc.); from RHEL 10.1 `DEFAULT` prefers hybrid ML-KEM on its own. `TEST-PQ` is accepted as a tolerated alias only (`params.tolerated_aliases`) |
 | `local_cannot_observe_live_groups` | info | no `ssl.SSLSocket.group()` (Python < 3.15) |
@@ -112,9 +183,12 @@ records the thresholds it was produced with.
   "url_detail": "host_only",              // mirrors the report's top-level url_detail
   "summary": {
     "endpoint_count": 9,
-    "endpoints_by_mode": {"discovery_only": 9},
-    "flags_by_severity": {"critical": 0, "high": 2, "medium": 3, "info": 3}
+    "endpoints_by_mode": {"probed": 6, "probe_skipped": 1, "discovery_only": 2},
+    "flags_by_severity": {"critical": 0, "high": 2, "medium": 4, "info": 7},
+    "endpoints_hybrid_pq_confirmed": 1,
+    "endpoints_hybrid_pq_refused": 4
   },
+  "probes": {"enabled": true, "allowlist": "all", "probed": 6, "failed": 0, "truncated": false, "budget_exhausted": false},
   "local_posture": {
     "scope_note": "Reflects ONLY the Nautobot worker that executed this Job.",
     "python_version": "3.12.9",
@@ -141,8 +215,22 @@ records the thresholds it was produced with.
       "transport": "starttls",           // tls|starttls|tls_opportunistic|plaintext|local_socket|ssh|unknown|not_applicable
       "tls_verify": true,                // true|false|null (unknown)
       "probe_kind": "starttls:mysql",    // how the endpoint would be exercised: tls|starttls:<proto>|ssh|null
-      "mode": "discovery_only",
-      "configured_certificate": null,    // SAML x509cert facts: key_type, key_size, signature_hash, not_after, days_remaining, ...
+      "mode": "probed",                  // discovery_only|probed|probe_skipped|probe_error
+      "probe": {
+        "negotiated_protocol": "TLSv1.3", "negotiated_cipher": "TLS_AES_256_GCM_SHA384",
+        "negotiated_group": "X25519", "negotiated_group_is_pq": false,
+        "hybrid_pq": "rejected", "hybrid_pq_group_offered": "X25519MLKEM768",
+        "tls1_0": "rejected", "tls1_1": "rejected", "rsa_kex_tls1_2": "rejected",
+        "default_handshake": {"...": "..."}
+      },
+      "certificate": {                   // probed leaf
+        "key_type": "RSA", "key_size": 2048, "signature_hash": "sha256",
+        "signature_algorithm": "sha256WithRSAEncryption", "not_after": "2027-06-01T00:00:00+00:00",
+        "days_remaining": 180, "subject_cn": "...", "issuer_cn": "...", "self_signed": false,
+        "quantum_vulnerable_key": true
+      },
+      "configured_certificate": null,    // SAML x509cert facts (same shape)
+      "ssh": null,                       // {"host_keys":[{"type","bits"}],"banner","server_pq_kex","server_pq_kex_basis","local_client_pq_kex"}
       "notes": [],
       "flags": [{"rule": "tls_verification_disabled", "severity": "medium", "message": "..."}]
     }
@@ -161,21 +249,30 @@ the already-redacted ones.
 The report includes these limitations verbatim, so "not flagged" is never read
 as "verified":
 
-- **What endpoints actually negotiate.** Discovery reads configuration only.
+- **What endpoints actually negotiate,** unless probes are enabled. Even then,
+  probes use the worker's openssl CLI, which may differ from Python's linked
+  OpenSSL.
 - **Inbound client TLS.** Browser and API traffic usually terminates at the
   F5/NGINX in front of Nautobot. Assess that listener separately.
 - **Groups negotiated on live traffic.** These can't be observed in-process on
   Python < 3.15.
-- **Server-side posture** of Redis, MySQL/PostgreSQL, Vault and LDAP.
+- **Server-side posture** of Redis, MySQL/PostgreSQL, Vault and LDAP beyond
+  what a handshake reveals: preference order, client-cert requirements and so
+  on.
 - **Other VMs.** Local posture covers one worker only. Web nodes, other Celery
   workers and the scheduler may differ.
 - **Host-level plumbing.** rsyslog → Splunk forwarding, OS repositories and
   proxies.
+- **SSH server PQ KEX.** This is a banner heuristic, not a test.
 
 ## Change-control notes
 
-- **No network connections.** The only subprocesses are local version/policy
-  queries.
+- **Discovery and local posture open no network connections.** Their only
+  subprocesses are local version/policy queries.
+- **Probes are off by default.** When enabled they are scoped to an explicit
+  allowlist, capped, logged, read-only and unauthenticated. A typical change
+  request can say: "≤ 6 TLS handshakes per listed host from worker *X*, no
+  credentials, no data."
 - **No secret values are emitted.** Only URL-shaped values are reported, and
   they are rendered through `_redact_url`, which always strips userinfo.
 - **Still read-only.** The Job remains `read_only = True` and
@@ -198,13 +295,15 @@ section supports the first action directly:
 | Advisory theme | How this section helps |
 |----------------|------------------------|
 | Inventory cryptographic dependencies | Discovery plus the `classical_public_key` rule give a per-endpoint RSA/ECC list with config sources, ready for a CBOM or the customer's PQC register |
+| Prioritize key establishment (harvest-now-decrypt-later) | Probes, through `endpoint_no_hybrid_pq`, `pq_downgrade_by_policy` and `pq_untestable_client`, show per endpoint whether hybrid ML-KEM is possible today, and whether the blocker is the server, the client library, or OS policy |
 | Transition planning | Local posture and the `local_openssl_lacks_pq` / `local_policy_lacks_pq_subpolicy` flags show what has to change on the hosts themselves (OpenSSL ≥ 3.5, RHEL `:PQ` subpolicy). That can go into the upgrade plan alongside the Nautobot upgrade |
-| Retire weak crypto first | `plaintext_transport`, `tls_opportunistic`, `tls_verification_disabled`, `cert_rsa_key_too_small`, `cert_sha1_signature` and `saml_sha1_algorithm` are prerequisites: a connection with no TLS cannot be made post-quantum |
-| CNSA 2.0 in acquisitions | Out of scope for a Job. The inventory does give procurement a list of the components (DB, Redis, Vault, IdP, Git) whose vendors need to answer CNSA 2.0 / ML-KEM questions |
+| Retire weak crypto first | `plaintext_transport`, `tls_opportunistic`, `tls_verification_disabled`, `cert_rsa_key_too_small`, `cert_sha1_signature`, `saml_sha1_algorithm`, plus `legacy_tls_accepted`, `rsa_key_exchange_accepted` and `ssh_host_key_weak` from probes, are prerequisites: an endpoint still on plaintext or TLS 1.0 cannot be made post-quantum |
+| CNSA 2.0 in acquisitions | Out of scope for a Job. The inventory does give procurement a list of the components (DB, Redis, Vault, IdP, Git) whose vendors need to answer CNSA 2.0 / ML-KEM questions. CNSA 2.0 specifies ML-KEM-1024, so for NSS-aligned customers set `endpoint_no_hybrid_pq.params.pq_group` to `SecP384r1MLKEM1024` (the default `X25519MLKEM768` is the widely deployed hybrid) |
 
 ## Testing
 
-`tests/test_crypto_posture.py` uses stdlib `unittest`. It needs only
+`tests/test_crypto_posture.py` (discovery, local posture, rules) and
+`tests/test_crypto_probes.py` (probes) use stdlib `unittest`. It needs only
 `cryptography` and no Nautobot, Django or network: `tests/job_loader.py` stubs
 the framework, and every subprocess call goes through a fake runner.
 
@@ -221,3 +320,6 @@ python -m unittest discover -s tests -v
    `Job.create_file()` (2.1+)? The repo doesn't produce files today.
 3. **Default.** Discovery and local posture run on every execution. They are
    cheap and make no network connections. Would you prefer an explicit toggle?
+4. **Probe binaries.** Probes rely on the worker's `openssl` CLI (3.5+ to test
+   ML-KEM) and `ssh-keyscan`. Should we add a Python-native TLS probe using
+   `ssl` on Python 3.15+, where `SSLSocket.group()` exists?

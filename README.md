@@ -37,7 +37,7 @@ which produces an interactive, PDF/Word-exportable report from it.
 | Migrations | Applied per-app counts and any pending migrations |
 | Retention | ObjectChange / JobResult / JobLogEntry / admin-log row counts (pre-upgrade pruning candidates) |
 | Pre-migrate audit | Captured output from Nautobot's `pre_migrate`, `audit_dynamic_groups`, and `audit_graphql_queries` management commands (when available on the running version) |
-| Crypto posture (PQC readiness) | Configuration-only inventory of the TLS/SSH endpoints Nautobot uses (DB, Redis/Sentinel, LDAP, SAML IdPs, secrets providers, Git, webhooks, ExternalIntegrations, SMTP, syslog): transport, TLS mode and verification, and configured-cert key type, size and expiry. Also records the worker's local OpenSSL, crypto-policy and FIPS posture. Data-driven flag rules with severities. Makes no network connections. See [docs/crypto-posture.md](docs/crypto-posture.md) |
+| Crypto posture (PQC readiness) | Inventory of the TLS/SSH endpoints Nautobot uses (DB, Redis/Sentinel, LDAP, SAML IdPs, secrets providers, Git, webhooks, ExternalIntegrations, SMTP, syslog): transport, TLS mode and verification, and configured-cert key type, size and expiry. Also records the worker's local OpenSSL, crypto-policy and FIPS posture. **Opt-in** handshake probes add the negotiated group, hybrid ML-KEM support, TLS 1.0/1.1, static-RSA, the leaf cert and SSH host keys. Data-driven flag rules with severities. See [docs/crypto-posture.md](docs/crypto-posture.md) |
 
 ### Data safety
 
@@ -71,9 +71,10 @@ No extra Python dependencies beyond Nautobot itself. Optional but nice-to-have:
 - **`PROMETHEUS_MULTIPROC_DIR`** configured and shared between uWSGI + Celery —
   lets the Prometheus probe see aggregated counts across all Nautobot workers
   instead of only its own process.
-- **`openssl`**, **`ssh`**, and on RHEL **`update-crypto-policies`** on the
-  worker. The crypto-posture section uses them for local version/policy
-  queries only, and records any that are missing as unavailable.
+- **`openssl`** (3.5+ to test hybrid ML-KEM), **`ssh`** / **`ssh-keyscan`**,
+  and on RHEL **`update-crypto-policies`** on the worker. The crypto-posture
+  section uses them for local version/policy queries and, only when enabled,
+  for the opt-in probes. Any that are missing are reported as unavailable.
 
 ---
 
@@ -148,7 +149,13 @@ After deploy, enable and run the Job once:
 5. *(Optional)* tick **Include full URLs** if the reviewer needs URL paths
    (e.g. to see which webhook endpoint is called). It is off by default. See
    [Data safety](#data-safety).
-6. Submit. The Job typically finishes in under a minute on a medium-sized
+6. *(Optional)* **Crypto posture: run active TLS/SSH probes**. Off by
+   default. When ticked, the Job makes short, unauthenticated `openssl s_client`
+   / `ssh-keyscan` handshakes, from the worker that runs the Job, to endpoints
+   it discovered in Nautobot's configuration. List the approved hosts in
+   **Crypto posture: probe allowlist** (or enter `all`). Hosts that were not
+   discovered are never probed.
+7. Submit. The Job typically finishes in under a minute on a medium-sized
    install; large installs with many plugins may take a few minutes.
 
 ### Retrieving the JSON output
@@ -200,6 +207,8 @@ repository's README for setup and usage.
 | "Permission denied" reading app source | The Nautobot worker user must be able to read the Python files of installed apps in its `site-packages`. |
 | `read_traffic_signals.prometheus_counters.legacy_view_hits` always empty | The Job's Celery worker has its own per-process Prometheus registry. Set `PROMETHEUS_MULTIPROC_DIR` (see the `prometheus_client` docs) and share it between uWSGI and Celery workers — then the probe aggregates across all processes. |
 | `pre_migrate_report` says `not_available` | The `pre_migrate` / `audit_dynamic_groups` / `audit_graphql_queries` management commands were added in Nautobot 2.x. On 1.x they simply don't exist — this is expected. |
+| `crypto_posture` probes all show `client_cannot_test_pq` | The worker's `openssl` CLI is older than 3.5 and can't offer ML-KEM groups. The rest of each probe still runs. Python's own OpenSSL is reported separately under `local_posture`. |
+| `crypto_posture` endpoints all `probe_skipped` | Probes are enabled but the allowlist doesn't name those hosts. Enter their hostnames or `all`. |
 | Output on 1.x has `\n`-escaped content | Nautobot 1.x wraps the Job's string return in `{"output": "..."}`. The webapp auto-unwraps this; to read the raw file by hand, run `jq -r .output assessment_job_output.json \| jq`. |
 
 ---
